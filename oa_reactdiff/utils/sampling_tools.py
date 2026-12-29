@@ -2,6 +2,7 @@ from typing import List
 import torch
 import numpy as np
 from oa_reactdiff.utils import bond_analyze
+from oa_reactdiff.dataset.elements import BH_C2A, BH_ELEMENT_SYMBOLS
 
 
 def write_xyz(mol, dataset_info, xyzfile="tmp.xyz"):
@@ -108,20 +109,27 @@ def assemble_sample_inputs(
     return h0
 
 
-def write_single_xyz(xyzfile, natoms, out):
-    C2A = {
-        1: "H",
-        6: "C",
-        7: "N",
-        8: "O",
-        9: "F",
-    }
+def write_single_xyz(xyzfile, natoms, out, n_elements: int = None):
+    """Write coordinates + element labels for one generated fragment.
+
+    Supports both the legacy 5-element layout (``node_nf=9``: ``[pos(3), one_hot(5), Z]``)
+    and the 12-element ``bh-pilot`` layout (``node_nf=16``: ``[pos(3), one_hot(12), Z]``).
+    Element identity is taken from the one-hot columns (not the possibly rescaled /
+    dropped ``charge`` column); the legacy path falls back to ``Z`` when ``n_elements``
+    is not supplied.
+    """
     with open(xyzfile, "w") as fo:
         fo.write(str(natoms) + "\n\n")
         for ele in out:
-            ele = ele[: 3 + 5 + 1]
-            x = ele[:3].cpu().numpy()
-            _a = C2A[ele[-1].long().item()]
+            if n_elements is None:
+                ele = ele[: 3 + 5 + 1]
+                x = ele[:3].cpu().numpy()
+                _a = BH_C2A[ele[-1].long().item()]
+            else:
+                x = ele[:3].cpu().numpy()
+                one_hot = ele[3 : 3 + n_elements]
+                idx = int(torch.argmax(one_hot).item())
+                _a = BH_ELEMENT_SYMBOLS[idx]
             _x = " ".join([str(__x) for __x in x])
             fo.write(f"{_a} {_x}\n")
 

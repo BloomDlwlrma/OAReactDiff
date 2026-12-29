@@ -29,6 +29,29 @@ class Normalizer(nn.Module):
     def unnormalize(self, x: Tensor, ind: int) -> Tensor:
         return x * self.norm_values[ind] + self.norm_biases[ind]
 
+    def normalize_xh(self, xh_list: List[Tensor]) -> List[Tensor]:
+        """Normalize combined ``[pos, one_hot..., charge]`` tensors feature-wise.
+
+        Used for fixed conditioning tensors (``xh_fixed`` in ``inpaint``) so they are
+        scaled identically to the training-time ``representations``.
+        """
+        out = []
+        for xh in xh_list:
+            pos = xh[:, : self.pos_dim]
+            one_hot = xh[:, self.pos_dim : -1]
+            charge = xh[:, -1:]
+            out.append(
+                torch.cat(
+                    [
+                        (pos - self.norm_biases[0]) / self.norm_values[0],
+                        (one_hot - self.norm_biases[1]) / self.norm_values[1],
+                        (charge - self.norm_biases[2]) / self.norm_values[2],
+                    ],
+                    dim=1,
+                )
+            )
+        return out
+
     def unnormalize_z(self, z_combined: List[Tensor]) -> List[Tensor]:
         for ii in range(len(z_combined)):
             z_combined[ii][:, : self.pos_dim] = self.unnormalize(

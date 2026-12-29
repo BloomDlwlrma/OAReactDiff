@@ -4,7 +4,10 @@ import os
 import shutil
 import torch
 
-from pl_trainer import DDPMModule
+from oa_reactdiff.trainer.pl_trainer import DDPMModule
+from oa_reactdiff.trainer.ema import EMACallback
+from oa_reactdiff.model import EGNN, LEFTNet
+
 from pytorch_lightning import Trainer, seed_everything
 from pytorch_lightning.callbacks.progress import TQDMProgressBar
 from pytorch_lightning.callbacks import (
@@ -13,10 +16,6 @@ from pytorch_lightning.callbacks import (
     LearningRateMonitor,
 )
 from pytorch_lightning.loggers import WandbLogger
-from pytorch_lightning.strategies.ddp import DDPStrategy
-
-from oa_reactdiff.trainer.ema import EMACallback
-from oa_reactdiff.model import EGNN, LEFTNet
 
 
 model_type = "leftnet"
@@ -57,10 +56,10 @@ leftnet_config = dict(
 
 if model_type == "leftnet":
     model_config = leftnet_config
-    model = LEFTNet
+    model_key = "leftnet"
 elif model_type == "egnn":
     model_config = egnn_config
-    model = EGNN
+    model_key = "egnn"
 else:
     raise KeyError("model type not implemented.")
 
@@ -111,6 +110,9 @@ enforce_same_encoding = None
 scales = [1.0, 2.0, 1.0]
 fixed_idx: Optional[List] = None
 eval_epochs = 10
+graph_mode = "dense"
+intra_cutoff_angstrom = 10.0
+eval_inplaint_during_training = False
 
 # ----Normalizer---
 norm_values: Tuple = (1.0, 1.0, 1.0)
@@ -145,29 +147,30 @@ ddpm = DDPMModule(
     loss_type,
     pos_only,
     process_type,
-    model,
+    model_key,
     enforce_same_encoding,
     scales,
     source=None,
     fixed_idx=fixed_idx,
     eval_epochs=eval_epochs,
+    graph_mode=graph_mode,
+    intra_cutoff_angstrom=intra_cutoff_angstrom,
+    eval_inplaint_during_training=eval_inplaint_during_training,
 )
 
 config = model_config.copy()
 config.update(optimizer_config)
 config.update(training_config)
-trainer = None
-if trainer is None or (isinstance(trainer, Trainer) and trainer.is_global_zero):
-    wandb_logger = WandbLogger(
-        project=project,
-        log_model=False,
-        name=run_name,
-    )
-    try:  # Avoid errors for creating wandb instances multiple times
-        wandb_logger.experiment.config.update(config)
-        wandb_logger.watch(ddpm.ddpm.dynamics, log="all", log_freq=100, log_graph=False)
-    except:
-        pass
+wandb_logger = WandbLogger(
+    project=project,
+    log_model=False,
+    name=run_name,
+)
+try:  # Avoid errors for creating wandb instances multiple times
+    wandb_logger.experiment.config.update(config)
+    wandb_logger.watch(ddpm.ddpm.dynamics, log="all", log_freq=100, log_graph=False)
+except Exception:
+    pass
 
 ckpt_path = f"checkpoint/{project}/{wandb_logger.experiment.name}"
 earlystopping = EarlyStopping(
@@ -190,20 +193,20 @@ if training_config["ema"]:
 
 if not os.path.isdir(ckpt_path):
     os.makedirs(ckpt_path)
-shutil.copy(f"../model/{model_type}.py", f"{ckpt_path}/{model_type}.py")
+shutil.copy(
+    os.path.join(os.path.dirname(__file__), "..", "model", f"{model_key}.py"),
+    f"{ckpt_path}/{model_type}.py",
+)
 
 print("config: ", config)
 
-strategy = None
-devices = [0]
-strategy = DDPStrategy(find_unused_parameters=True)
-if strategy is not None:
-    devices = list(range(torch.cuda.device_count()))
-if len(devices) == 1:
-    strategy = None
+# PyTorch Lightning 2.x single-GPU trainer configuration.
+accelerator = "gpu" if torch.cuda.is_available() else "cpu"
+devices = 1
+strategy = "auto"
 trainer = Trainer(
     max_epochs=2000,
-    accelerator="gpu",
+    accelerator=accelerator,
     deterministic=False,
     devices=devices,
     strategy=strategy,
@@ -215,7 +218,6 @@ trainer = Trainer(
     gradient_clip_val=training_config["gradient_clip_val"],
     limit_train_batches=200,
     limit_val_batches=20,
-    # max_time="00:10:00:00",
 )
 
 trainer.fit(ddpm)

@@ -1,3 +1,4 @@
+import math
 from typing import List
 import numpy as np
 
@@ -35,7 +36,7 @@ def rmsd_core(mol1, mol2, threshold=0.5, same_order=False):
         return rmsd
     total_permutations = 1
     for c in count:
-        total_permutations *= np.math.factorial(c)  # type: ignore
+        total_permutations *= math.factorial(int(c))
     if total_permutations < 1e4:
         bfm = BruteForceOrderMatcher(mol1)
         _, rmsd = bfm.fit(mol2)
@@ -62,17 +63,44 @@ def pymatgen_rmsd(
         mol1 = xyz2pmg(mol1)
     if isinstance(mol2, str):
         mol2 = xyz2pmg(mol2)
-    rmsd = rmsd_core(mol1, mol2, threshold)
+    rmsd = rmsd_core(mol1, mol2, threshold, same_order=same_order)
     if ignore_chirality:
-        coords = mol2.cart_coords
+        coords = mol2.cart_coords.copy()
         coords[:, -1] = -coords[:, -1]
         mol2_reflect = Molecule(
             species=mol2.species,
             coords=coords,
         )
-        rmsd_reflect = rmsd_core(mol1, mol2_reflect, threshold)
+        rmsd_reflect = rmsd_core(mol1, mol2_reflect, threshold, same_order=same_order)
         rmsd = min(rmsd, rmsd_reflect)
     return rmsd
+
+
+def kabsch_rmsd_same_order(coords_a: np.ndarray, coords_b: np.ndarray) -> float:
+    """Optimal proper-rotation RMSD between two (N, 3) coordinate sets in 1:1 order.
+
+    Coordinates are centered before the Kabsch rotation; reflection is not allowed.
+    """
+    coords_a = np.asarray(coords_a, dtype=np.float64)
+    coords_b = np.asarray(coords_b, dtype=np.float64)
+    if coords_a.shape != coords_b.shape or coords_a.ndim != 2 or coords_a.shape[1] != 3:
+        raise ValueError(
+            f"Expected matching (N, 3) coordinate arrays, got {coords_a.shape} and "
+            f"{coords_b.shape}"
+        )
+    if coords_a.shape[0] == 0:
+        return 0.0
+    a = coords_a - coords_a.mean(axis=0, keepdims=True)
+    b = coords_b - coords_b.mean(axis=0, keepdims=True)
+    # Cross-covariance H = a^T b; find rotation R minimizing ||a R - b||.
+    h = a.T @ b
+    u, _, vt = np.linalg.svd(h)
+    d = np.sign(np.linalg.det(vt.T @ u.T))
+    # Proper rotation (det = +1) only; reflection is not a valid alignment.
+    correction = np.diag([1.0, 1.0, d if d != 0 else 1.0])
+    rot = vt.T @ correction @ u.T
+    diff = a @ rot.T - b
+    return float(np.sqrt(np.mean(np.sum(diff * diff, axis=1))))
 
 
 def batch_rmsd(
@@ -81,7 +109,22 @@ def batch_rmsd(
     xh: List[Tensor],
     idx: int = 1,
     threshold=0.5,
+    same_order: bool = False,
+    strict: bool = True,
 ):
+    """Per-reaction RMSD between generated and reference fragment ``idx``.
+
+    Args:
+        fragments_nodes: per-fragment atom-count tensors.
+        out_samples: per-fragment ``(M, 3 + n_elements + 1)`` tensors (generated).
+        xh: per-fragment reference tensors (ground truth).
+        idx: fragment index to score (1 = transition state).
+        threshold: permutation-matcher threshold passed to pymatgen.
+        same_order: if True use 1:1 Kabsch RMSD without atom permutation search
+            (required for large organometallic complexes).
+        strict: if True (default), propagate errors instead of silently returning
+            a saturated 1.0 RMSD.  Set False only for legacy behaviour.
+    """
     rmsds = []
     out_samples_use = out_samples[idx]
     xh_use = xh[idx]
@@ -91,10 +134,21 @@ def batch_rmsd(
         end_ind += natoms
         mol1 = xh2pmg(out_samples_use[start_ind:end_ind])
         mol2 = xh2pmg(xh_use[start_ind:end_ind])
-        try:
-            rmsd = pymatgen_rmsd(mol1, mol2, ignore_chirality=True, threshold=threshold)
-        except:
-            rmsd = 1.0
+        if same_order:
+            rmsd = kabsch_rmsd_same_order(mol1.cart_coords, mol2.cart_coords)
+        else:
+            try:
+                rmsd = pymatgen_rmsd(
+                    mol1,
+                    mol2,
+                    ignore_chirality=True,
+                    threshold=threshold,
+                    same_order=same_order,
+                )
+            except Exception:
+                if strict:
+                    raise
+                rmsd = 1.0
         rmsds.append(min(rmsd, 1.0))
         start_ind = end_ind
     return rmsds

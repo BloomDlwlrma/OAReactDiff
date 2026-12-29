@@ -706,20 +706,37 @@ class LEFTNet(torch.nn.Module):
 
     @staticmethod
     def assemble_nodemask(edge_index: Tensor, pos: Tensor):
-        node_mask = torch.zeros(pos.size(0), device=pos.device)
-        node_mask[:] = -1
-        _i, _j = edge_index
-        _ind = 0
-        for center in range(pos.size(0)):
-            if node_mask[center] > -1:
-                continue
-            _connected = _j[torch.where(_i == center)]
-            _connected = torch.concat(
-                [_connected, torch.tensor([center], device=pos.device)]
-            )
-            node_mask[_connected] = _ind
-            _ind += 1
-        return node_mask
+        """Label connected components of the (undirected) graph ``edge_index``.
+
+        Vectorized label propagation (``scatter_reduce(..., reduce="amin")``); the
+        component id equals the ascending rank of each component's smallest node index,
+        matching the upstream sequential ``for center in range(N)`` reference without
+        any per-node Python loop or device synchronization.
+
+        Args:
+            edge_index (Tensor): ``[2, E]`` directed edges of a single graph.
+            pos (Tensor): ``[N, 3]`` coordinates (only ``N`` and the device matter).
+
+        Returns:
+            Tensor: ``[N]`` float tensor of component ids in ``0..C-1``.
+        """
+        n_nodes = pos.size(0)
+        device = pos.device
+        labels = torch.arange(n_nodes, device=device, dtype=torch.long)
+        if edge_index.numel() == 0:
+            return labels.to(dtype=pos.dtype)
+        i, j = edge_index
+        # Propagate the minimum node index across every edge until convergence.
+        # The number of iterations is bounded by the graph diameter (not N).
+        for _ in range(n_nodes):
+            updated = labels.clone()
+            updated.scatter_reduce_(0, i, labels[j], reduce="amin", include_self=True)
+            updated.scatter_reduce_(0, j, labels[i], reduce="amin", include_self=True)
+            if torch.equal(updated, labels):
+                break
+            labels = updated
+        _, inverse = torch.unique(labels, sorted=True, return_inverse=True)
+        return inverse.to(dtype=pos.dtype)
 
     def forward(
         self,

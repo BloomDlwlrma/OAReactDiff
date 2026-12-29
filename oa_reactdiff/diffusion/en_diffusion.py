@@ -10,7 +10,10 @@ from oa_reactdiff.dynamics import EGNNDynamics
 from oa_reactdiff.utils import (
     get_n_frag_switch,
     get_mask_for_frag,
-    get_edges_index,
+    get_graph_edges_index,
+    DEFAULT_INTRA_CUTOFF_ANGSTROM,
+    GRAPH_MODE_DENSE,
+    validate_graph_mode,
 )
 
 import oa_reactdiff.diffusion._utils as utils
@@ -32,6 +35,8 @@ class EnVariationalDiffusion(nn.Module):
         loss_type: str = "l2",
         pos_only: bool = False,
         fixed_idx: Optional[List] = None,
+        graph_mode: str = GRAPH_MODE_DENSE,
+        intra_cutoff_angstrom: float = DEFAULT_INTRA_CUTOFF_ANGSTROM,
     ):
         super().__init__()
         assert loss_type in {"vlb", "l2"}
@@ -43,6 +48,9 @@ class EnVariationalDiffusion(nn.Module):
         self.loss_type = loss_type
         self.pos_only = pos_only
         self.fixed_idx = fixed_idx or []
+        validate_graph_mode(graph_mode)
+        self.graph_mode = graph_mode
+        self.intra_cutoff_angstrom = float(intra_cutoff_angstrom)
 
         self.pos_dim = dynamics.pos_dim
         self.node_nfs = dynamics.node_nfs
@@ -50,6 +58,25 @@ class EnVariationalDiffusion(nn.Module):
         self.T = schdule.gamma_module.timesteps
         self.norm_values = normalizer.norm_values
         self.norm_biases = normalizer.norm_biases
+        # Number of categorical element channels per fragment:
+        # node_nf - pos_dim (position) - 1 (charge column).  Dynamic replacement for
+        # the upstream hardcoded `node_nfs[ii] - 4` (which assumed 3 pos + 1 charge).
+        self.num_elements = [nf - self.pos_dim - 1 for nf in self.node_nfs]
+
+    def get_edge_index(
+        self,
+        combined_mask: Tensor,
+        fragments_nodes: List[Tensor],
+        pos: Tensor,
+    ) -> Tensor:
+        """Build the reaction graph for the configured ``graph_mode``."""
+        return get_graph_edges_index(
+            graph_mode=self.graph_mode,
+            combined_mask=combined_mask,
+            fragments_nodes=fragments_nodes,
+            pos=pos,
+            intra_cutoff=self.intra_cutoff_angstrom,
+        )
 
     # ------ FORWARD PASS ------
 
@@ -72,8 +99,13 @@ class EnVariationalDiffusion(nn.Module):
         device = representations[0]["pos"].device
         masks = [repre["mask"] for repre in representations]
         combined_mask = torch.cat(masks)
-        edge_index = get_edges_index(combined_mask, remove_self_edge=True)
         fragments_nodes = [repr["size"] for repr in representations]
+        # Build the graph from the raw (un-normalized) reference positions before
+        # normalizing the representations in place.
+        pos_raw = torch.cat([repr["pos"] for repr in representations], dim=0)
+        edge_index = self.get_edge_index(
+            combined_mask, fragments_nodes, pos_raw
+        )
         n_frag_switch = get_n_frag_switch(fragments_nodes)
 
         # Normalize data, take into account volume change in x.
@@ -361,8 +393,9 @@ class EnVariationalDiffusion(nn.Module):
             for ii in range(len(representations))
         ]
 
-        # only keep first several elements
-        z_t = [_z_t[:, : 3 + 5 + 1] for _z_t in z_t]
+        # Keep the full per-fragment node feature width (dynamic `node_nfs`), instead
+        # of upstream's hardcoded 3 (pos) + 5 (elements) + 1 (charge) slice.
+        z_t = [_z_t[:, : self.node_nfs[ii]] for ii, _z_t in enumerate(z_t)]
         for ii, repr in enumerate(representations):
             representations[ii]["charge"] = representations[ii]["charge"][:, :1]
         # for ohe of atom types
@@ -373,8 +406,10 @@ class EnVariationalDiffusion(nn.Module):
             for repr in representations
         ]
         est_atoms = [
-            self.normalizer.unnormalize(_z_t[:, self.pos_dim : -1], ind=1)
-            for _z_t in z_t
+            self.normalizer.unnormalize(
+                _z_t[:, self.pos_dim : self.pos_dim + self.num_elements[ii]], ind=1
+            )
+            for ii, _z_t in enumerate(z_t)
         ]
         centered_atoms = [_est_atoms - 1 for _est_atoms in est_atoms]
         log_ph_cat_proportionals = [
@@ -478,7 +513,8 @@ class EnVariationalDiffusion(nn.Module):
             get_mask_for_frag(natm_nodes) for natm_nodes in fragments_nodes
         ]
         combined_mask = torch.cat(fragments_masks)
-        edge_index = get_edges_index(combined_mask, remove_self_edge=True)
+        pos_h0 = torch.cat([_h0[:, : self.pos_dim] for _h0 in h0], dim=0)
+        edge_index = self.get_edge_index(combined_mask, fragments_nodes, pos_h0)
         n_frag_switch = get_n_frag_switch(fragments_nodes)
 
         zt_xh = self.sample_combined_position_feature_noise(masks=fragments_masks)
@@ -682,21 +718,26 @@ class EnVariationalDiffusion(nn.Module):
             mu=mu_x, sigma=sigma_x, masks=masks, fix_noise=fix_noise
         )
 
+        # Unnormalize position (ind=0), categorical (ind=1) and charge (ind=2) with
+        # their own feature-level statistics (the upstream code wrongly passed the
+        # fragment index `ii`).
         pos_0 = [
-            self.normalizer.unnormalize(x0_xh[ii][:, : self.pos_dim], ii)
+            self.normalizer.unnormalize(x0_xh[ii][:, : self.pos_dim], 0)
             for ii in range(len(masks))
         ]
         cat_0 = [
-            self.normalizer.unnormalize(x0_xh[ii][:, self.pos_dim : -1], ii)
+            self.normalizer.unnormalize(x0_xh[ii][:, self.pos_dim : -1], 1)
             for ii in range(len(masks))
         ]
         charge_0 = [
-            torch.round(self.normalizer.unnormalize(x0_xh[ii][:, -1:], ii)).long()
+            torch.round(self.normalizer.unnormalize(x0_xh[ii][:, -1:], 2)).long()
             for ii in range(len(masks))
         ]
 
         cat_0 = [
-            F.one_hot(torch.argmax(cat_0[ii], dim=1), self.node_nfs[ii] - 4).long()
+            F.one_hot(
+                torch.argmax(cat_0[ii], dim=1), self.num_elements[ii]
+            ).long()
             for ii in range(len(masks))
         ]
         return pos_0, cat_0, charge_0
@@ -744,11 +785,9 @@ class EnVariationalDiffusion(nn.Module):
             get_mask_for_frag(natm_nodes) for natm_nodes in fragments_nodes
         ]
         combined_mask = torch.cat(fragments_masks)
-        edge_index = get_edges_index(combined_mask, remove_self_edge=True)
-        n_frag_switch = get_n_frag_switch(fragments_nodes)
-
-        h0 = [_xh_fixed[:, self.pos_dim :].long() for _xh_fixed in xh_fixed]
-
+        # Work on a private copy so the caller's tensors are not mutated by the
+        # per-fragment re-centering below (batching reuses the dataset tensors).
+        xh_fixed = [_xh_fixed.clone() for _xh_fixed in xh_fixed]
         for ii, _ in enumerate(xh_fixed):
             xh_fixed[ii][:, : self.pos_dim] = utils.remove_mean_batch(
                 xh_fixed[ii][:, : self.pos_dim],
@@ -761,6 +800,20 @@ class EnVariationalDiffusion(nn.Module):
             ),
             combined_mask,
         )
+        # Normalize fixed features the same way the training representations are
+        # normalized; `noised_representation(xh_fixed, ...)` expects normalized xh.
+        xh_fixed_normalized = self.normalizer.normalize_xh(xh_fixed)
+        # Fixed feature tail used to clamp pos_only states: keep the float tail
+        # (upstream cast to .long(), truncating normalized Z for rescale_max_z).
+        # With unit norm_values/norm_biases this equals the normalized tail.
+        h0 = [xf[:, self.pos_dim :].clone() for xf in xh_fixed_normalized]
+        # Raw (un-normalized) feature tail returned in the output samples, matching
+        # `out_samples` position scale (unnormalized `pos`).
+        raw_tail = [xf[:, self.pos_dim :].clone() for xf in xh_fixed]
+
+        pos_h0 = torch.cat([_xf[:, : self.pos_dim] for _xf in xh_fixed], dim=0)
+        edge_index = self.get_edge_index(combined_mask, fragments_nodes, pos_h0)
+        n_frag_switch = get_n_frag_switch(fragments_nodes)
 
         zt_xh = self.sample_combined_position_feature_noise(masks=fragments_masks)
         if self.pos_only:
@@ -801,7 +854,7 @@ class EnVariationalDiffusion(nn.Module):
                 )
 
                 zt_known, _ = self.noised_representation(
-                    xh_fixed, fragments_masks, gamma_s
+                    xh_fixed_normalized, fragments_masks, gamma_s
                 )
                 zt_unknown = self.sample_p_zs_given_zt(
                     s=s_array,
@@ -866,8 +919,8 @@ class EnVariationalDiffusion(nn.Module):
             conditions=conditions,
         )
         if self.pos_only:
-            cat = [_h0[:, :-1] for _h0 in h0]
-            charge = [_h0[:, -1:] for _h0 in h0]
+            cat = [_t[:, :-1] for _t in raw_tail]
+            charge = [_t[:, -1:] for _t in raw_tail]
         utils.assert_mean_zero_with_mask(
             torch.cat(
                 [_pos[:, : self.pos_dim] for _pos in pos],
@@ -909,11 +962,7 @@ class EnVariationalDiffusion(nn.Module):
             get_mask_for_frag(natm_nodes) for natm_nodes in fragments_nodes
         ]
         combined_mask = torch.cat(fragments_masks)
-        edge_index = get_edges_index(combined_mask, remove_self_edge=True)
-        n_frag_switch = get_n_frag_switch(fragments_nodes)
-
-        h0 = [_xh_fixed[:, self.pos_dim :].long() for _xh_fixed in xh_fixed]
-
+        xh_fixed = [_xh_fixed.clone() for _xh_fixed in xh_fixed]
         for ii, _ in enumerate(xh_fixed):
             xh_fixed[ii][:, : self.pos_dim] = utils.remove_mean_batch(
                 xh_fixed[ii][:, : self.pos_dim],
@@ -926,6 +975,12 @@ class EnVariationalDiffusion(nn.Module):
             ),
             combined_mask,
         )
+        xh_fixed_normalized = self.normalizer.normalize_xh(xh_fixed)
+        h0 = [xf[:, self.pos_dim :].clone() for xf in xh_fixed_normalized]
+        raw_tail = [xf[:, self.pos_dim :].clone() for xf in xh_fixed]
+        pos_h0 = torch.cat([_xf[:, : self.pos_dim] for _xf in xh_fixed], dim=0)
+        edge_index = self.get_edge_index(combined_mask, fragments_nodes, pos_h0)
+        n_frag_switch = get_n_frag_switch(fragments_nodes)
 
         zt_xh = self.sample_combined_position_feature_noise(masks=fragments_masks)
         if self.pos_only:
@@ -966,7 +1021,7 @@ class EnVariationalDiffusion(nn.Module):
                 )
 
                 zt_known, _ = self.noised_representation(
-                    xh_fixed, fragments_masks, gamma_s
+                    xh_fixed_normalized, fragments_masks, gamma_s
                 )
                 zt_unknown = self.sample_p_zs_given_zt(
                     s=s_array,
@@ -1031,8 +1086,8 @@ class EnVariationalDiffusion(nn.Module):
             conditions=conditions,
         )
         if self.pos_only:
-            cat = [_h0[:, :-1] for _h0 in h0]
-            charge = [_h0[:, -1:] for _h0 in h0]
+            cat = [_t[:, :-1] for _t in raw_tail]
+            charge = [_t[:, -1:] for _t in raw_tail]
         utils.assert_mean_zero_with_mask(
             torch.cat(
                 [_pos[:, : self.pos_dim] for _pos in pos],

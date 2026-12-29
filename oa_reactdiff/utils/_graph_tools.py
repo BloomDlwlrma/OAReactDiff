@@ -5,6 +5,20 @@ import numpy as np
 import torch
 from torch import Tensor
 
+# Graph construction modes for the three-fragment diffusion model.
+GRAPH_MODE_DENSE = "dense"
+GRAPH_MODE_INTRA_RADIUS_PLUS_ONE_TO_ONE_INTER = "intra_radius_plus_one_to_one_inter"
+GRAPH_MODES = (GRAPH_MODE_DENSE, GRAPH_MODE_INTRA_RADIUS_PLUS_ONE_TO_ONE_INTER)
+DEFAULT_INTRA_CUTOFF_ANGSTROM = 10.0
+
+
+def validate_graph_mode(graph_mode: str) -> str:
+    if graph_mode not in GRAPH_MODES:
+        raise ValueError(
+            f"Unknown graph_mode {graph_mode!r}; expected one of {list(GRAPH_MODES)}"
+        )
+    return graph_mode
+
 
 def get_edges_index(
     combined_mask: Tensor,
@@ -34,6 +48,124 @@ def get_edges_index(
         adj = adj.fill_diagonal_(False)
     edges = torch.stack(torch.where(adj), dim=0)
     return edges
+
+
+def get_edges_index_sparse(
+    fragments_nodes: List[Tensor],
+    pos: Tensor,
+    intra_cutoff: float = DEFAULT_INTRA_CUTOFF_ANGSTROM,
+    remove_self_edge: bool = True,
+) -> Tensor:
+    r"""Build the ``intra_radius_plus_one_to_one_inter`` edge set.
+
+    Node ordering is fragment-major (``cat([frag_0_pos, frag_1_pos, ...])``), i.e. the
+    same ordering produced by ``BaseDataset.collate_fn`` and consumed by
+    ``EnVariationalDiffusion``.
+
+    For every reaction sample ``m`` in the batch:
+
+    * **Intra-fragment edges:** all directed pairs ``(i, j)`` belonging to the same
+      fragment with ``i != j`` and ``||pos_i - pos_j|| <= intra_cutoff``.
+    * **Inter-fragment edges:** bidirectional 1-to-1 atom-mapped edges connecting atom
+      ``k`` of fragment ``a`` to atom ``k`` of fragment ``b`` for every pair of
+      fragments ``a < b`` and every atom ``k``.  Because the three fragments share a
+      1-to-1 atom order, every atom keeps its counterpart edges across
+      ``R <-> TS <-> P`` without ever creating cross-sample edges.
+
+    Args:
+        fragments_nodes: per-fragment ``(B,)`` atom-count tensors.  The fragments must
+            be atom-conserved (identical counts for each sample in the batch); a
+            ``ValueError`` is raised otherwise.
+        pos: ``(M, 3)`` coordinates in fragment-major node order.
+        intra_cutoff: intra-fragment distance cutoff in Angstrom.
+        remove_self_edge: if True, never emit ``(i, i)`` self-loops.
+
+    Returns:
+        Tensor: ``[2, n_edges]`` long tensor, sorted by ``(src, dst)``.
+    """
+    if len(fragments_nodes) == 0:
+        raise ValueError("fragments_nodes must contain at least one fragment")
+    n_fragments = len(fragments_nodes)
+    batch_sizes = [int(t.shape[0]) for t in fragments_nodes]
+    if len(set(batch_sizes)) != 1:
+        raise ValueError(f"All fragments must share the batch size, got {batch_sizes}")
+    batch_size = batch_sizes[0]
+    device = pos.device
+
+    sizes = torch.stack([t.long().to(device) for t in fragments_nodes], dim=1)
+    if n_fragments > 1 and not torch.all(sizes == sizes[:, :1]):
+        raise ValueError(
+            "Sparse graph mode requires atom-conserved fragments (identical atom "
+            f"counts across R/TS/P per sample); got sizes {sizes.tolist()}"
+        )
+    n_atoms = sizes[:, 0]  # (B,)
+
+    # Fragment-major global indices: fragment f spans
+    # [frag_start[f], frag_start[f] + sum(n_atoms)).
+    frag_totals = n_atoms.sum()  # all fragments share the same per-sample counts
+    frag_start = [f * int(frag_totals) for f in range(n_fragments)]
+    offsets = torch.zeros(batch_size + 1, dtype=torch.long, device=device)
+    offsets[1:] = torch.cumsum(n_atoms, dim=0)
+
+    edge_parts = []
+    for m in range(batch_size):
+        n = int(n_atoms[m].item())
+        if n == 0:
+            continue
+        start = int(offsets[m].item())
+        # Intra-fragment: radius cutoff, directed, no self-loops.
+        for f in range(n_fragments):
+            base = frag_start[f] + start
+            frag_pos = pos[base : base + n]
+            dist = torch.cdist(frag_pos, frag_pos)
+            adj = dist <= float(intra_cutoff)
+            if remove_self_edge:
+                adj = adj.fill_diagonal_(False)
+            src, dst = torch.where(adj)
+            if src.numel():
+                edge_parts.append(torch.stack([src + base, dst + base], dim=0))
+        # Inter-fragment: bidirectional 1-to-1 atom-mapped edges for every pair.
+        if n > 0:
+            k = torch.arange(n, dtype=torch.long, device=device)
+            for a in range(n_fragments):
+                for b in range(a + 1, n_fragments):
+                    a_ids = frag_start[a] + start + k
+                    b_ids = frag_start[b] + start + k
+                    edge_parts.append(torch.stack([a_ids, b_ids], dim=0))
+                    edge_parts.append(torch.stack([b_ids, a_ids], dim=0))
+
+    if not edge_parts:
+        return torch.zeros((2, 0), dtype=torch.long, device=device)
+    edge_index = torch.cat(edge_parts, dim=1)
+    # Deterministic ordering by (src, dst).
+    n_total = pos.size(0)
+    keys = edge_index[0] * n_total + edge_index[1]
+    _, order = torch.sort(keys)
+    return edge_index[:, order]
+
+
+def get_graph_edges_index(
+    graph_mode: str,
+    combined_mask: Tensor,
+    fragments_nodes: List[Tensor],
+    pos: Tensor,
+    intra_cutoff: float = DEFAULT_INTRA_CUTOFF_ANGSTROM,
+) -> Tensor:
+    r"""Dispatch edge construction by ``graph_mode``.
+
+    ``"dense"`` is the backward-compatible upstream all-pairs graph; ``"intra_radius_
+    plus_one_to_one_inter"`` is the sparse 3-fragment graph built from per-sample
+    atom counts (never derived from ``combined_mask`` so cross-sample leaks are
+    impossible by construction).
+    """
+    validate_graph_mode(graph_mode)
+    if graph_mode == GRAPH_MODE_DENSE:
+        return get_edges_index(combined_mask, remove_self_edge=True)
+    return get_edges_index_sparse(
+        fragments_nodes=fragments_nodes,
+        pos=pos,
+        intra_cutoff=intra_cutoff,
+    )
 
 
 def get_subgraph_mask(edge_index: Tensor, n_frag_switch: Tensor) -> Tensor:

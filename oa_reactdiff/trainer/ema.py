@@ -25,8 +25,14 @@ class EMACallback(Callback):
     If `use_ema_weights`, then the ema parameters of the network is set after training end.
     """
 
-    def __init__(self, decay=1e-4, use_ema_weights: bool = True):
-        self.decay = 1.0 - decay  # due to the different defition of `decay`
+    def __init__(self, decay=0.999, use_ema_weights: bool = True):
+        # timm's ModelEmaV2 uses the standard convention
+        # `ema = decay * ema + (1 - decay) * model`, so `decay` is passed through
+        # unchanged.  (Upstream inverted it with `1.0 - decay`, which turned a
+        # configured 0.999 into 0.001 and effectively disabled the EMA.)
+        if not 0.0 <= decay <= 1.0:
+            raise ValueError(f"decay must be in [0, 1], got {decay}")
+        self.decay = decay
         self.ema = None
         self.use_ema_weights = use_ema_weights
 
