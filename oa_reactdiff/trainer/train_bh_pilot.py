@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import torch
+from pytorch_lightning.callbacks import Timer
 
 from oa_reactdiff.dataset.bh_rtp import ProcessedBHReaction
 from oa_reactdiff.dataset.elements import BH_NODE_NFS
@@ -43,6 +44,22 @@ from oa_reactdiff.trainer.ema import EMACallback
 from oa_reactdiff.trainer.pl_trainer import DDPMModule
 
 logger = logging.getLogger(__name__)
+
+
+class _PerChunkTimer(Timer):
+    """Lightning ``Timer`` that gives every chunk invocation a fresh budget.
+
+    PL 2.4 persists the cumulative ``time_elapsed`` in the checkpoint and its
+    ``Timer.load_state_dict`` restores it into ``_offset``.  A resumed chunk
+    (e.g. chunk 2 of min(50 epochs, 12h)) would therefore already be over its
+    budget and stop at 0 steps (``Timer.on_fit_start`` -> ``_check_time_remaining``).
+    For resumable chunked training each invocation gets the full ``duration``
+    budget, so we deliberately ignore the loaded elapsed time.
+    """
+
+    def load_state_dict(self, state_dict) -> None:  # noqa: ARG002 - ignore elapsed
+        # Fresh budget per chunk: do not restore cumulative time_elapsed.
+        self._offset = 0
 
 
 def _model_config_dict(cfg: BhPilotConfig) -> Dict[str, Any]:
@@ -252,6 +269,40 @@ def _resolve_resume_and_max_time(
     return resume, max_time
 
 
+def _build_callbacks(cfg: BhPilotConfig, max_time: Optional[str]) -> List[Any]:
+    """Training callbacks; ``max_time`` becomes a fresh-budget ``_PerChunkTimer``."""
+    from pytorch_lightning.callbacks import (
+        EarlyStopping,
+        LearningRateMonitor,
+        ModelCheckpoint,
+    )
+
+    callbacks: List[Any] = [
+        EarlyStopping(
+            monitor="val-totloss",
+            patience=cfg.training.early_stopping_patience,
+            verbose=True,
+            log_rank_zero_only=True,
+        ),
+        ModelCheckpoint(
+            monitor="val-totloss",
+            dirpath=cfg.training.output_directory,
+            filename="ddpm-{epoch:03d}-{val-totloss:.2f}",
+            every_n_epochs=1,
+            save_top_k=cfg.training.save_top_k,
+            save_last=True,
+        ),
+        LearningRateMonitor(logging_interval="step"),
+    ]
+    if cfg.training.use_ema:
+        callbacks.append(EMACallback(decay=cfg.training.ema_decay))
+    if max_time is not None:
+        # Per-chunk timer: a resumed chunk gets a fresh wall-clock budget
+        # (the stock Trainer(max_time=...) Timer persists cumulative elapsed).
+        callbacks.append(_PerChunkTimer(duration=max_time, interval="step"))
+    return callbacks
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     logging.basicConfig(level=logging.INFO)
     args = parse_args(argv)
@@ -268,7 +319,10 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     ddpm = _build_ddpm_module(cfg)
     surgery_counts = None
-    if cfg.training.is_transfer_arm:
+    if cfg.training.is_transfer_arm and not resume_from_checkpoint:
+        # Fresh Arm B start: pretrained surgery.  On a resume chunk the
+        # checkpoint already carries the (possibly fine-tuned) weights, so skip
+        # the redundant surgery (and the pretrained ckpt path need not exist).
         surgery_counts = apply_pretrained_surgery(ddpm, cfg)
 
     # The arm-B warmup schedule is stored on the module itself.
@@ -292,36 +346,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     # Full training loop uses PyTorch Lightning 2.4 `Trainer` and the
     # ProcessedBHReaction datasets.
     from pytorch_lightning import Trainer, seed_everything
-    from pytorch_lightning.callbacks import (
-        EarlyStopping,
-        LearningRateMonitor,
-        ModelCheckpoint,
-    )
 
     seed_everything(cfg.training.seed, workers=True)
     device = args.device
     if device == "auto":
         device = "gpu" if torch.cuda.is_available() else "cpu"
 
-    callbacks = [
-        EarlyStopping(
-            monitor="val-totloss",
-            patience=cfg.training.early_stopping_patience,
-            verbose=True,
-            log_rank_zero_only=True,
-        ),
-        ModelCheckpoint(
-            monitor="val-totloss",
-            dirpath=cfg.training.output_directory,
-            filename="ddpm-{epoch:03d}-{val-totloss:.2f}",
-            every_n_epochs=1,
-            save_top_k=cfg.training.save_top_k,
-            save_last=True,
-        ),
-        LearningRateMonitor(logging_interval="step"),
-    ]
-    if cfg.training.use_ema:
-        callbacks.append(EMACallback(decay=cfg.training.ema_decay))
+    callbacks = _build_callbacks(cfg, max_time)
 
     # Keep Lightning's CSV logger out of the repository root (gitignored dir).
     os.makedirs(cfg.training.lightning_log_directory, exist_ok=True)
@@ -333,7 +364,6 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     trainer = Trainer(
         max_epochs=cfg.training.max_epochs,
-        max_time=max_time,
         accelerator=device,
         devices=1,
         strategy="auto",

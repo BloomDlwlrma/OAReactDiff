@@ -76,7 +76,7 @@ class TrainingConfig:
     # min(50 epochs, 12h) with a convergence check between chunks).  Both default
     # to None, which leaves the audited single-run behavior unchanged.
     resume_from_checkpoint: Optional[str] = None
-    max_time: Optional[str] = None  # Lightning wall-clock cap, e.g. "12:00:00"
+    max_time: Optional[str] = None  # Lightning wall-clock cap, e.g. "00:12:00:00" (12h)
     batch_size: int = 1
     num_workers: int = 0
     gradient_clip: bool = True

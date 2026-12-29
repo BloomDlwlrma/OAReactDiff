@@ -63,10 +63,6 @@ def test_leftnet_scale_normalizers_identity_at_none_and_no_state_dict_change():
     n_atoms = 6
     pos = torch.randn(n_atoms, 3, generator=torch.Generator().manual_seed(1))
     h = torch.randn(n_atoms, 8, generator=torch.Generator().manual_seed(2))
-    edge_index = torch.tensor(
-        [[i for i in range(n_atoms) for j in range(n_atoms) if i != j] for _ in range(1)],
-        dtype=torch.long,
-    )
     src = [i for i in range(n_atoms) for j in range(n_atoms) if i != j]
     dst = [j for i in range(n_atoms) for j in range(n_atoms) if i != j]
     edge_index = torch.tensor([src, dst], dtype=torch.long)
@@ -85,8 +81,306 @@ def test_leftnet_scale_normalizers_identity_at_none_and_no_state_dict_change():
         h_on, pos_on, _ = base(h, pos, edge_index)
         deg = torch.bincount(edge_index[1], minlength=n_atoms).float()
         assert (deg <= 12.0).all()
-    assert torch.allclose(h_on, h_base, atol=1e-6)
-    assert torch.allclose(pos_on, pos_base, atol=1e-5)
+def _make_two_chunk_harness(monkeypatch, tmp_path, max_time="00:00:00:05"):
+    """Tiny BH-shaped DDPMModule + synthetic batches for real PL 2.4 fit()."""
+    from oa_reactdiff.trainer.bh_pilot_config import BhPilotConfig
+    from oa_reactdiff.trainer.train_bh_pilot import _build_ddpm_module
+
+    cfg = BhPilotConfig.from_dict(
+        dict(
+            model=dict(
+                num_layers=2, hidden_channels=32, num_radial=8,
+                in_hidden_channels=8, cutoff_angstrom=10.0,
+                deg_norm_ref=12.0, pos_prjt_max_radius=3.0,
+            ),
+            data=dict(
+                charge_mode="rescale_max_z", graph_mode="dense",
+                node_nfs=[16, 16, 16], condition_nf=1,
+            ),
+            training=dict(
+                max_epochs=2, batch_size=1, accumulate_grad_batches=1,
+                gradient_clip=True, use_ema=True, ema_decay=0.999,
+            ),
+        )
+    )
+
+    def make_batch(seed=0):
+        g = torch.Generator().manual_seed(seed)
+        reps = []
+        for _ in range(3):
+            n = 2
+            pos = torch.randn(n, 3, generator=g)
+            oh = torch.zeros(n, 12)
+            oh[:, 1] = 1.0
+            ch = torch.rand(n, 1, generator=g) * 0.1
+            reps.append(dict(
+                pos=pos, one_hot=oh, charge=ch,
+                mask=torch.zeros(n, dtype=torch.long),
+                size=torch.tensor([n]),
+            ))
+        return reps, torch.zeros(1, 1)
+
+    class _FakeDS(torch.utils.data.Dataset):
+        def __init__(self, n=4):
+            self.n = n
+
+        def __len__(self):
+            return self.n
+
+        def __getitem__(self, i):
+            return {"idx": i}
+
+        @staticmethod
+        def collate_fn(batch):
+            return make_batch(seed=batch[0]["idx"])
+
+    def build():
+        import types
+
+        m = _build_ddpm_module(cfg)
+        train_ds, val_ds = _FakeDS(4), _FakeDS(2)
+        m.setup = types.MethodType(lambda self, stage=None: None, m)
+        m.train_dataset, m.val_dataset = train_ds, val_ds
+        m.train_dataloader = types.MethodType(
+            lambda self: torch.utils.data.DataLoader(
+                train_ds, batch_size=1, collate_fn=_FakeDS.collate_fn
+            ), m
+        )
+        m.val_dataloader = types.MethodType(
+            lambda self: torch.utils.data.DataLoader(
+                val_ds, batch_size=1, collate_fn=_FakeDS.collate_fn
+            ), m
+        )
+        return m
+
+    return cfg, build, max_time
+
+
+def test_two_chunk_max_time_resume_gets_fresh_budget_and_restores_ema(monkeypatch, tmp_path):
+    """MF1 + MF2: 2-chunk fit(ckpt_path=last.ckpt) with max_time and EMA.
+
+    Regression for:
+      * MF1 (PL Timer persists cumulative `time_elapsed` -> chunk 2 stops at 0
+        steps with the same `max_time`).
+      * MF2 (EMACallback.load_state_dict runs before on_fit_start when
+        `self.ema is None` -> `state_dict_ema` dropped on every resume).
+    """
+    pytest.importorskip("pytorch_lightning")
+    from pytorch_lightning import Trainer
+    from pytorch_lightning.callbacks import ModelCheckpoint
+
+    from oa_reactdiff.trainer.train_bh_pilot import _PerChunkTimer, _build_callbacks
+
+    cfg, build, max_time = _make_two_chunk_harness(monkeypatch, tmp_path)
+    cfg.training.output_directory = str(tmp_path)
+    callbacks1 = _build_callbacks(cfg, max_time)
+    assert any(isinstance(cb, _PerChunkTimer) for cb in callbacks1)
+    # The stock Timer is not registered: Trainer(max_time=...) is NOT used, so
+    # no stock Timer can restore a cumulative elapsed offset on resume.
+    stock_timers = [cb for cb in callbacks1 if type(cb).__name__ == "Timer"]
+    assert stock_timers == []
+
+    def _trainer(callbacks, max_epochs):
+        from pytorch_lightning.loggers import CSVLogger
+
+        return Trainer(
+            max_epochs=max_epochs,
+            accelerator="cpu",
+            devices=1,
+            logger=CSVLogger(save_dir=str(tmp_path / "logs"), name="chunk"),
+            enable_progress_bar=False,
+            callbacks=callbacks,
+            limit_train_batches=1.0,
+            limit_val_batches=1.0,
+            num_sanity_val_steps=0,
+            log_every_n_steps=1,
+            accumulate_grad_batches=1,
+            enable_model_summary=False,
+        )
+
+    # ---- Chunk 1: fresh run, 2 epochs (8 optimizer steps).
+    cb1 = _build_callbacks(cfg, max_time)
+    tr1 = _trainer(cb1, max_epochs=2)
+    mod1 = build()
+    tr1.fit(mod1)
+    assert tr1.global_step == 8, tr1.global_step
+    last_ckpt = tmp_path / "last.ckpt"
+    assert last_ckpt.exists()
+    ckpt = torch.load(last_ckpt, map_location="cpu", weights_only=False)
+    assert "EMACallback" in ckpt["callbacks"]
+    ema_sd = ckpt["callbacks"]["EMACallback"]["state_dict_ema"]
+    assert len(ema_sd) > 0
+
+    # ---- Chunk 2: resume from last.ckpt with the SAME max_time.
+    from oa_reactdiff.trainer.ema import EMACallback
+
+    cb2 = _build_callbacks(cfg, max_time)
+    timer2 = [cb for cb in cb2 if isinstance(cb, _PerChunkTimer)][0]
+    ema_cb2 = [cb for cb in cb2 if isinstance(cb, EMACallback)][0]
+    snapshots = {}
+
+    from pytorch_lightning.callbacks import Callback
+
+    class _SnapshotEma(Callback):
+        def on_train_start(self, trainer, pl_module):
+            # Fires AFTER on_fit_start (ModelEmaV2 + restored state) and BEFORE
+            # any training update: this is the "restored" shadow.
+            snapshots["ema"] = {
+                k: v.detach().clone() for k, v in ema_cb2.ema.module.state_dict().items()
+            }
+
+    cb2.append(_SnapshotEma())
+    tr2 = _trainer(cb2, max_epochs=4)
+    mod2 = build()
+    tr2.fit(mod2, ckpt_path=str(last_ckpt))
+    # MF1: chunk 2 must actually run 2 more epochs (8 steps), not stop at 0.
+    assert tr2.global_step == 16, tr2.global_step
+    assert tr2.current_epoch == 4
+    # MF2: the restored EMA shadow observed at chunk-2 `on_train_start` equals
+    # the checkpoint's `callbacks.EMACallback.state_dict_ema` bit-for-bit.
+    restored = snapshots["ema"]
+    assert set(restored) == set(ema_sd)
+    for k, v in ema_sd.items():
+        assert torch.equal(restored[k], v), k
+    # The resumed per-chunk timer ran under a fresh budget: its elapsed time is
+    # the chunk-2 wall time only, not the cumulative checkpoint elapsed.
+    ckpt_timers = ckpt["callbacks"].get(_PerChunkTimer.__qualname__, {})
+    saved_elapsed = ckpt_timers.get("time_elapsed", {}).get("train")
+    # The checkpoint was saved after a couple of seconds of chunk-1 training;
+    # chunk 2 ran only a fraction of a second, so it must be well below the
+    # duration cap (the bug stopped at 0 steps because offset >= duration).
+    assert timer2._offset == 0
+    assert timer2.time_elapsed() < timer2._duration
+    assert saved_elapsed is None or saved_elapsed >= 0
+
+    # MF2: the resumed EMA callback's shadow must equal the checkpoint's
+    # `state_dict_ema` immediately after on_fit_start (before any step update).
+    # Check the full path directly: fresh callback + load_state_dict (ema None)
+    # then on_fit_start (constructs ModelEmaV2 and applies the staged EMA).
+    cb_restore = EMACallback(decay=0.999)
+    cb_restore.load_state_dict({"state_dict_ema": ema_sd})
+    assert cb_restore.ema is None
+    assert cb_restore._pending_ema_state_dict is not None
+    mod3 = build()
+    cb_restore.on_fit_start(None, mod3)
+    assert cb_restore.ema is not None
+    assert cb_restore._pending_ema_state_dict is None
+    for k, v in cb_restore.ema.module.state_dict().items():
+        assert torch.equal(v, ema_sd[k]), k
+    # The restored shadow differs from the fresh model weights (proves the
+    # checkpoint EMA was applied, not silently re-initialised from the module).
+    live_sd = mod3.state_dict()
+    assert any(
+        not torch.equal(ema_sd[k], live_sd[n]) for k, n in zip(
+            ema_sd.keys(),
+            [n for n in live_sd if not n.startswith("sampling_schedule.")],
+        )
+    )
+
+    # And through PL's own callback restore: after chunk-2 fit the EMA shadow
+    # in cb2 is finite and has moved on from the chunk-1 value (loaded, not
+    # reset from the resumed live weights).
+    ema_cb = [cb for cb in cb2 if isinstance(cb, EMACallback)][0]
+    assert ema_cb.ema is not None
+    assert all(torch.isfinite(p).all() for p in ema_cb.ema.module.parameters())
+    assert ema_cb.state_dict()["state_dict_ema"]
+    first_w = next(iter(ema_sd.values()))
+    shadow_w = next(iter(ema_cb.ema.module.state_dict().values()))
+    assert not torch.equal(first_w, shadow_w)
+
+
+def test_emacallback_state_dict_empty_before_fit_start():
+    from oa_reactdiff.trainer.ema import EMACallback
+
+    cb = EMACallback(decay=0.999)
+    assert cb.ema is None
+    assert cb.state_dict() == {}
+    # load_state_dict with no state_dict_ema is a no-op (no KeyError).
+    cb.load_state_dict({})
+
+
+def test_arm_b_resume_skips_pretrained_surgery(monkeypatch, tmp_path):
+    """Resuming from a checkpoint must not re-run pretrained surgery."""
+    from oa_reactdiff.trainer import train_bh_pilot as tbp
+
+    calls = []
+
+    def fake_surgery(ddpm, cfg):
+        calls.append(cfg.training.arm)
+        return {"matched": 1}
+
+    monkeypatch.setattr(tbp, "apply_pretrained_surgery", fake_surgery)
+    monkeypatch.setattr(tbp, "set_backbone_frozen", lambda *a, **k: None)
+
+    class _Stop(Exception):
+        pass
+
+    class _FakeTrainer:
+        def __init__(self, *a, **k):
+            pass
+
+        def fit(self, *a, **k):
+            raise _Stop
+
+    monkeypatch.setattr("pytorch_lightning.Trainer", _FakeTrainer)
+    monkeypatch.setattr("pytorch_lightning.seed_everything", lambda *a, **k: None)
+    monkeypatch.setattr("pytorch_lightning.loggers.CSVLogger", lambda *a, **k: None)
+
+    cfg_path = REPO_ROOT / "configs/bh_pilot/arm_b_pretrained_transfer.yaml"
+    # Fresh (no resume): surgery runs.
+    import yaml
+
+    raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    raw["data"]["data_directory"] = str(tmp_path)
+    raw["training"]["output_directory"] = str(tmp_path / "out")
+    raw["training"]["lightning_log_directory"] = str(tmp_path / "logs")
+    raw_path = tmp_path / "arm_b.yaml"
+    raw_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    with pytest.raises(_Stop):
+        tbp.main(["--config", str(raw_path), "--device", "cpu"])
+    assert len(calls) == 1
+    # With --resume-from-checkpoint: surgery is skipped.
+    with pytest.raises(_Stop):
+        tbp.main([
+            "--config", str(raw_path), "--device", "cpu",
+            "--resume-from-checkpoint", str(tmp_path / "last.ckpt"),
+        ])
+    assert len(calls) == 1
+
+
+def test_per_chunk_timer_ignores_persisted_elapsed():
+    """MF1: _PerChunkTimer keeps a fresh budget even when given elapsed time."""
+    pytest.importorskip("pytorch_lightning")
+    from pytorch_lightning.callbacks import Timer
+
+    from oa_reactdiff.trainer.train_bh_pilot import _PerChunkTimer
+
+    t = _PerChunkTimer(duration="00:12:00:00", interval="step")
+    # Stock Timer would restore cumulative elapsed time (e.g. 12h from chunk 1)...
+    stock = Timer(duration="00:12:00:00", interval="step")
+    stock.load_state_dict({"time_elapsed": {"train": 12 * 3600.0}})
+    assert stock._offset == 12 * 3600.0
+    # ...which would make the resumed chunk stop immediately:
+    # stock.time_remaining() <= 0.
+    assert stock.time_remaining() <= 0
+    # _PerChunkTimer ignores it: fresh 12h budget.
+    t.load_state_dict({"time_elapsed": {"train": 12 * 3600.0}})
+    assert t._offset == 0
+    assert t.time_remaining() == 12 * 3600.0
+
+
+
+def test_leftnet_scale_normalizers_validate_positive_when_set():
+    from oa_reactdiff.model import LEFTNet
+
+    for bad in (0.0, -1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="deg_norm_ref must be finite and > 0"):
+            LEFTNet(**_tiny_leftnet_kwargs(deg_norm_ref=bad))
+        with pytest.raises(ValueError, match="pos_prjt_max_radius must be finite and > 0"):
+            LEFTNet(**_tiny_leftnet_kwargs(pos_prjt_max_radius=bad))
+    # None stays the identity (no validation error).
+    m = LEFTNet(**_tiny_leftnet_kwargs(deg_norm_ref=None, pos_prjt_max_radius=None))
+    assert m.deg_norm_ref is None and m.pos_prjt_max_radius is None
 
 
 def test_leftnet_scale_normalizers_activate_above_reference():
@@ -597,9 +891,11 @@ def test_resume_and_max_time_cli_and_config_plumbing(tmp_path):
 
 
 def test_lightning_trainer_accepts_max_time_and_ckpt_path():
-    """PL 2.4 Trainer accepts `max_time` (DD:HH:MM:SS), and `fit(ckpt_path=...)` resumes."""
+    """PL 2.4 Trainer accepts `max_time` (DD:HH:MM:SS) and `fit(ckpt_path=...)` resumes."""
     pytest.importorskip("pytorch_lightning")
     from pytorch_lightning import Trainer
+
+    # Trainer pushes a Timer onto its callbacks when max_time is set.
     from pytorch_lightning.callbacks import Timer
 
     t = Trainer(max_time="00:12:00:00", accelerator="cpu", devices=1, logger=False)

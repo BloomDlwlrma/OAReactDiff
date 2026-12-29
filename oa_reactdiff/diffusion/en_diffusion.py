@@ -1246,9 +1246,19 @@ class EnVariationalDiffusion(nn.Module):
             mu=mu, sigma=sigma_t_given_s, masks=masks, fix_noise=fix_noise
         )
 
-        for ii in range(len(masks)):
-            zt[ii][:, : self.pos_dim] = utils.remove_mean_batch(
-                zt[ii][:, : self.pos_dim],
-                masks[ii],
+        # Project down to avoid numerical runaway of the center of gravity.
+        # Out-of-place per-fragment reassembly (no in-place slice overwrite).
+        zt = [
+            torch.cat(
+                [
+                    utils.remove_mean_batch(
+                        zt[ii][:, : self.pos_dim],
+                        masks[ii],
+                    ),
+                    zt[ii][:, self.pos_dim :],
+                ],
+                dim=-1,
             )
+            for ii in range(len(masks))
+        ]
         return zt

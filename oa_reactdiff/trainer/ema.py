@@ -35,10 +35,20 @@ class EMACallback(Callback):
         self.decay = decay
         self.ema = None
         self.use_ema_weights = use_ema_weights
+        # Staging area for `state_dict_ema` loaded from a checkpoint before
+        # `on_fit_start` has constructed `ModelEmaV2` (PL restores callback
+        # state during `Trainer._run` before `on_fit_start` is called).
+        self._pending_ema_state_dict = None
 
     def on_fit_start(self, trainer, pl_module):
         "Initialize `ModelEmaV2` from timm to keep a copy of the moving average of the weights"
         self.ema = ModelEmaV2(pl_module, decay=self.decay, device=None)
+        # Apply EMA weights resumed from a checkpoint (loaded earlier, when
+        # `self.ema` was still None).  Ignore-the-reset semantics: the shadow is
+        # the checkpoint's EMA, not the fresh copy of the live weights.
+        if self._pending_ema_state_dict is not None:
+            self.ema.module.load_state_dict(self._pending_ema_state_dict)
+            self._pending_ema_state_dict = None
 
     def on_train_batch_end(
         self,
@@ -83,14 +93,23 @@ class EMACallback(Callback):
     def state_dict(self):
         if self.ema is not None:
             return {"state_dict_ema": get_state_dict(self.ema, unwrap_model)}
+        # No shadow yet (e.g. saved before on_fit_start): return an empty dict
+        # so PL skips this callback instead of storing None.
+        return {}
 
     # def on_load_checkpoint(self, checkpoint):
     #     if self.ema is not None:
     #         self.ema.module.load_state_dict(checkpoint["state_dict_ema"])
 
     def load_state_dict(self, state_dict: Dict[str, Any]) -> None:
+        saved = state_dict.get("state_dict_ema")
+        if saved is None:
+            return
         if self.ema is not None:
-            self.ema.module.load_state_dict(state_dict["state_dict_ema"])
+            self.ema.module.load_state_dict(saved)
+        else:
+            # Restored before on_fit_start creates ModelEmaV2: stage it.
+            self._pending_ema_state_dict = saved
 
     def store(self, parameters):
         "Save the current parameters for restoring later."

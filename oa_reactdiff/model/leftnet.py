@@ -626,6 +626,16 @@ class LEFTNet(torch.nn.Module):
         # Optional transfer-time scale normalizers (plain float attributes; no
         # parameters/buffers, so the state_dict inventory is unchanged).  Both
         # default to None, which is the exact identity (Transition1x path).
+        if deg_norm_ref is not None and not (
+            math.isfinite(float(deg_norm_ref)) and float(deg_norm_ref) > 0
+        ):
+            raise ValueError(f"deg_norm_ref must be finite and > 0 when set, got {deg_norm_ref!r}")
+        if pos_prjt_max_radius is not None and not (
+            math.isfinite(float(pos_prjt_max_radius)) and float(pos_prjt_max_radius) > 0
+        ):
+            raise ValueError(
+                f"pos_prjt_max_radius must be finite and > 0 when set, got {pos_prjt_max_radius!r}"
+            )
         self.deg_norm_ref = float(deg_norm_ref) if deg_norm_ref is not None else None
         self.pos_prjt_max_radius = (
             float(pos_prjt_max_radius) if pos_prjt_max_radius is not None else None
