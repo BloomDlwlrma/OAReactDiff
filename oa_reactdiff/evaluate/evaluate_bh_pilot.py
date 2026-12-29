@@ -162,9 +162,35 @@ def _load_model(
             map_location="cpu",
             weights_only=False,
         )
-        charge_mode = args.charge_mode or "drop"
-        graph_mode = args.graph_mode or "dense"
-        intra_cutoff = args.intra_cutoff_angstrom or 10.0
+        # Default from the checkpoint's own hparams (the trained charge_mode /
+        # graph_mode / intra cutoff) before falling back; explicit CLI flags still
+        # override below.
+        hparams = getattr(module, "hparams", None)
+        training_hparams = {}
+        if hparams is not None:
+            training_hparams = hparams.get("training_config", {}) or {}
+        charge_mode = (
+            args.charge_mode
+            or training_hparams.get("charge_mode")
+            or "drop"
+        )
+        graph_mode = (
+            args.graph_mode
+            or (hparams.get("graph_mode") if hparams is not None else None)
+            or training_hparams.get("graph_mode")
+            or getattr(module.ddpm, "graph_mode", None)
+            or "dense"
+        )
+        intra_cutoff = (
+            args.intra_cutoff_angstrom
+            if args.intra_cutoff_angstrom is not None
+            else (
+                (hparams.get("intra_cutoff_angstrom") if hparams is not None else None)
+                or training_hparams.get("intra_cutoff_angstrom")
+                or getattr(module.ddpm, "intra_cutoff_angstrom", None)
+                or 10.0
+            )
+        )
     if args.charge_mode:
         charge_mode = args.charge_mode
     if args.graph_mode:
@@ -235,7 +261,11 @@ def generate_ts_inpaintions(
             else:
                 core_rmsd = None
             gates = evaluate_geometry_gates(
-                gen_ts_pos, ref_ts_z, reactive_mask=reactive_mask, dative_edges=dative_edges
+                gen_ts_pos,
+                ref_ts_z,
+                reactive_mask=reactive_mask,
+                dative_edges=dative_edges,
+                active_bond_pairs=record.active_bond_pairs,
             )
             results.append(
                 {

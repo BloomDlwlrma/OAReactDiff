@@ -84,24 +84,122 @@ def test_min_interatomic_clash_check():
     assert res_bad["clash_count"] == 1
 
 
-def test_reactive_core_distance_check():
-    from oa_reactdiff.evaluate.bh_chemistry_gates import reactive_core_distance_check
+def test_reactive_mask_spread_is_descriptor_only_and_bond_check_is_passfail():
+    from oa_reactdiff.evaluate.bh_chemistry_gates import (
+        reactive_bond_distance_check,
+        reactive_core_distance_check,
+        reactive_mask_spread_descriptor,
+    )
 
     coords = np.array(
         [
             [0.0, 0.0, 0.0],   # Pd
-            [2.05, 0.0, 0.0],  # C_moderator
-            [4.2, 0.0, 0.0],   # N -- 2.15 from C, 4.2 from Pd (> 3.0 -> fails)
+            [2.05, 0.0, 0.0],  # C
+            [4.2, 0.0, 0.0],   # N -- 4.2 from Pd (real reactive_mask spans 3.9-6.9 A)
         ]
     )
     mask = [True, True, True]
-    res = reactive_core_distance_check(coords, mask)
-    assert res["pass"] is False
-    assert res["max_distance"] == pytest.approx(4.2)
-    # Within window (Pd-C 2.05, C-N 1.45, Pd-N 3.5 would exceed, so place N at 1.5)
-    coords_ok = np.array([[0.0, 0.0, 0.0], [2.05, 0.0, 0.0], [2.05, 1.45, 0.0]])
-    res_ok = reactive_core_distance_check(coords_ok, mask)
-    assert res_ok["pass"] is True
+    # Spread is a reported descriptor only, never pass/fail.
+    spread = reactive_mask_spread_descriptor(coords, mask)
+    assert spread["max_distance"] == pytest.approx(4.2)
+    # No active bonds supplied -> non-failing no-op.
+    res_no_bonds = reactive_bond_distance_check(coords, None)
+    assert res_no_bonds["pass"] is True and res_no_bonds["checked"] == 0
+    # Active bonds within the window pass; out-of-window fails.
+    res_ok = reactive_bond_distance_check(coords, [[0, 1], [1, 2]])
+    assert res_ok["pass"] is True and res_ok["checked"] == 2
+    assert res_ok["max_distance"] == pytest.approx(2.15, abs=1e-6)
+    res_bad = reactive_bond_distance_check(coords, [[0, 2]])
+    assert res_bad["pass"] is False
+    # Deprecated wrapper keeps the spread as descriptor and scores active bonds.
+    wrapped = reactive_core_distance_check(coords, mask, active_bond_pairs=[[0, 1]])
+    assert wrapped["max_distance"] == pytest.approx(4.2)
+    assert wrapped["pass"] is True
+
+
+def test_real_pilot_reference_ts_gates_all_pass():
+    """Calibration: the 10 real bh_rtp.v1 pilot reference TS geometries pass the gates."""
+    import json
+    from pathlib import Path
+
+    from oa_reactdiff.evaluate.bh_chemistry_gates import (
+        evaluate_geometry_gates,
+        summarize_gate_rows,
+    )
+
+    fixture = Path(__file__).parent / "fixtures" / "bh_pilot_pilot10_reference_ts.json"
+    data = json.loads(fixture.read_text())
+    records = data["records"]
+    assert len(records) == 10
+    rows = []
+    for rec in records:
+        coords = np.asarray(rec["coords"], dtype=np.float64)
+        z = rec["atomic_numbers"]
+        g = evaluate_geometry_gates(
+            coords,
+            z,
+            reactive_mask=rec["reactive_mask"],
+            dative_edges=rec["dative_edges"],
+            active_bond_pairs=rec["active_bond_pairs"],
+        )
+        rows.append(g.to_dict())
+        assert g.passed, (rec["reference_id"], g.to_dict())
+    summary = summarize_gate_rows(rows)
+    assert summary["pass_rate"] == 1.0
+    assert summary["pd_coordination_pass_rate"] == 1.0
+    assert summary["clash_pass_rate"] == 1.0
+    assert summary["reactive_bond_pass_rate"] == 1.0
+    assert summary["dative_pass_rate"] == 1.0
+    # Pd coordination numbers on real references are 3-8 (bisphosphine complexes up to 8).
+    all_cns = [c for r in rows for c in r["pd_coordination_numbers"]]
+    assert all_cns and min(all_cns) >= 3 and max(all_cns) <= 8
+
+
+def test_obviously_bad_synthetic_geometries_fail():
+    """Synthetic bad structures must still fail the gates."""
+    from oa_reactdiff.evaluate.bh_chemistry_gates import evaluate_geometry_gates
+
+    # Pd detached >3.5 A from all donors -> coordination fails.
+    coords = np.array(
+        [
+            [0.0, 0.0, 0.0],     # Pd
+            [5.0, 0.0, 0.0],     # P (5 A away)
+            [0.0, 5.0, 0.0],     # N (5 A away)
+        ]
+    )
+    g = evaluate_geometry_gates(coords, [46, 15, 7], reactive_mask=[True, True, True])
+    assert g.pd_coordination_pass is False
+    assert g.passed is False
+
+    # Atom overlap <0.5 A -> clash fail.
+    coords_overlap = np.array(
+        [
+            [0.0, 0.0, 0.0],     # Pd
+            [0.4, 0.0, 0.0],     # C overlapping
+            [2.1, 0.0, 0.0],     # P
+            [-2.1, 0.0, 0.0],    # N
+        ]
+    )
+    g2 = evaluate_geometry_gates(coords_overlap, [46, 6, 15, 7])
+    assert g2.pd_clash is True
+    assert g2.clash_pass is False
+    assert g2.passed is False
+
+    # Active bond too long -> reactive bond fail.
+    coords_bond = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [2.1, 0.0, 0.0],
+            [-2.1, 0.0, 0.0],
+            [0.0, 2.2, 0.0],
+            [4.5, 0.0, 0.0],
+        ]
+    )
+    g3 = evaluate_geometry_gates(
+        coords_bond, [46, 6, 6, 15, 7], active_bond_pairs=[[0, 4]]
+    )
+    assert g3.reactive_bond_pass is False
+    assert g3.passed is False
 
 
 def test_dative_geometry_check():

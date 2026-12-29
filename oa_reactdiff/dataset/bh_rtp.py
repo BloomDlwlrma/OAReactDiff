@@ -40,7 +40,7 @@ import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -338,6 +338,7 @@ class BhReactionRecord:
     dative_edges: List[Any] = field(default_factory=list)
     reactive_mask: List[bool] = field(default_factory=list)
     component_mask: List[int] = field(default_factory=list)
+    active_bond_pairs: List[Any] = field(default_factory=list)
     extra: Dict[str, Any] = field(default_factory=dict)
 
 
@@ -403,7 +404,8 @@ class ProcessedBHReaction:
             manifest_ts_map or _BH_DEFAULT_TS_CLASS_MAP
         )
         self._validate_manifest_split_counts()
-        self.table = _read_manifest_table(self.data_dir)
+        # Verify the reactions-table checksum *before* parsing it so a corrupted
+        # parquet raises BHRtpSchemaError rather than a pyarrow/pandas error.
         if strict_sha256:
             for candidate in [
                 self.data_dir / "reactions.parquet",
@@ -413,6 +415,7 @@ class ProcessedBHReaction:
                 if candidate.is_file():
                     _check_sha256(candidate, self.manifest, self.data_dir)
                     break
+        self.table = _read_manifest_table(self.data_dir)
 
         self._rows = [row for row in self.table if str(row.get("split", "")) == self.split]
         self._validate_manifest_counts_against_rows()
@@ -660,6 +663,7 @@ class ProcessedBHReaction:
                     torch.tensor(bool(is_double_ended), dtype=torch.bool, device=self.device)
                 )
 
+            active_bond_pairs = _parse_edge_list(row.get("active_bond_pairs_json"))
             self.records.append(
                 BhReactionRecord(
                     reaction_id=str(row.get("reaction_id", sample_idx)),
@@ -681,12 +685,13 @@ class ProcessedBHReaction:
                     dative_edges=dative_edges,
                     reactive_mask=reactive_mask,
                     component_mask=component_mask,
+                    active_bond_pairs=active_bond_pairs,
                     extra={
                         "ligand_id": row.get("ligand_id"),
                         "ligand_class": row.get("ligand_class"),
                         "graph_id": row.get("source_graph_id", row.get("graph_id")),
                         "ts_class": ts_class,
-                        "active_bond_pairs": _parse_edge_list(row.get("active_bond_pairs_json")),
+                        "active_bond_pairs": active_bond_pairs,
                         "component_mask_counts": _json_cell(row.get("component_mask_counts_json")),
                     },
                 )
