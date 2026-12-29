@@ -709,9 +709,13 @@ class LEFTNet(torch.nn.Module):
         """Label connected components of the (undirected) graph ``edge_index``.
 
         Vectorized label propagation (``scatter_reduce(..., reduce="amin")``); the
-        component id equals the ascending rank of each component's smallest node index,
-        matching the upstream sequential ``for center in range(N)`` reference without
-        any per-node Python loop or device synchronization.
+        component id equals the ascending rank of each component's smallest node
+        index.  This implements true undirected connected components rather than the
+        upstream sequential ``for center in range(N)`` loop, which was a directed
+        greedy pass that could overwrite labels on symmetric graphs (e.g. a 2-sample
+        batch got ~20 spurious ids where 2 components exist).  On the realistic
+        per-fragment contiguous cutoff graph used by LEFTNet both give the same
+        partition; on multi-edge graphs the new code is the correct one.
 
         Args:
             edge_index (Tensor): ``[2, E]`` directed edges of a single graph.

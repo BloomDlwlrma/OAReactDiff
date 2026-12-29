@@ -89,6 +89,13 @@ class TrainingConfig:
     backbone_learning_rate_multiplier: float = 1.0
     # Arm C compact architecture is expressed via the model section overrides
     output_directory: str = "model_path/oareactdiff_bh_pilot_runs"
+    # Checkpoint/log retention (see SF6): keep only the best few checkpoints per
+    # run, stop early well before max_epochs, and keep Lightning logs out of the
+    # repo root.
+    save_top_k: int = 3
+    early_stopping_patience: int = 200
+    log_every_n_steps: int = 1
+    lightning_log_directory: str = "lightning_logs"
 
     @property
     def is_transfer_arm(self) -> bool:

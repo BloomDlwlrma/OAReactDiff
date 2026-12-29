@@ -146,7 +146,6 @@ def apply_pretrained_surgery(ddpm_module: DDPMModule, cfg: BhPilotConfig) -> Dic
         node_nfs=list(cfg.data.node_nfs) or list(BH_NODE_NFS),
         leftnet_kwargs=model_config,
         charge_mode=cfg.data.charge_mode,
-        seed=cfg.training.seed,
         strict=True,
     )
     counts = summary_counts(report)
@@ -257,31 +256,47 @@ def main(argv: Optional[List[str]] = None) -> int:
         device = "gpu" if torch.cuda.is_available() else "cpu"
 
     callbacks = [
-        EarlyStopping(monitor="val-totloss", patience=2000, verbose=True, log_rank_zero_only=True),
+        EarlyStopping(
+            monitor="val-totloss",
+            patience=cfg.training.early_stopping_patience,
+            verbose=True,
+            log_rank_zero_only=True,
+        ),
         ModelCheckpoint(
             monitor="val-totloss",
             dirpath=cfg.training.output_directory,
             filename="ddpm-{epoch:03d}-{val-totloss:.2f}",
             every_n_epochs=1,
-            save_top_k=-1,
+            save_top_k=cfg.training.save_top_k,
+            save_last=True,
         ),
         LearningRateMonitor(logging_interval="step"),
     ]
     if cfg.training.use_ema:
         callbacks.append(EMACallback(decay=cfg.training.ema_decay))
 
+    # Keep Lightning's CSV logger out of the repository root (gitignored dir).
+    os.makedirs(cfg.training.lightning_log_directory, exist_ok=True)
+    from pytorch_lightning.loggers import CSVLogger
+
+    csv_logger = CSVLogger(
+        save_dir=cfg.training.lightning_log_directory, name=cfg.training.arm
+    )
+
     trainer = Trainer(
         max_epochs=cfg.training.max_epochs,
         accelerator=device,
         devices=1,
         strategy="auto",
-        log_every_n_steps=1,
+        log_every_n_steps=cfg.training.log_every_n_steps,
         callbacks=callbacks,
         accumulate_grad_batches=cfg.training.accumulate_grad_batches,
         gradient_clip_val=cfg.training.gradient_clip_value,
         limit_train_batches=cfg.training.limit_train_batches,
         limit_val_batches=cfg.training.limit_val_batches,
         precision=cfg.training.precision,
+        logger=csv_logger,
+        default_root_dir=cfg.training.lightning_log_directory,
     )
     trainer.fit(ddpm)
     return 0

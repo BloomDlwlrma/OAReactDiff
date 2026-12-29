@@ -1,5 +1,5 @@
 import math
-from typing import List
+from typing import Any, List, Optional
 import numpy as np
 
 from pymatgen.core import Molecule
@@ -13,10 +13,32 @@ from pymatgen.io.xyz import XYZ
 
 from torch import Tensor
 
+# 12-element bh-pilot feature width: pos(3) + one_hot(12) + charge(1).
+BH_NODE_FEATURE_WIDTH = 3 + 12 + 1
 
-def xh2pmg(xh):
+
+def xh_atomic_numbers(xh: Any) -> np.ndarray:
+    """Atomic numbers from a combined ``xh`` tensor.
+
+    Legacy 9-wide Transition1x features (``[pos(3), one_hot(5), Z]``) carry the
+    atomic number in the last column.  The 12-element BH layout (16-wide,
+    ``[pos(3), one_hot(12), charge(1)]``) stores a normalized/zeroed charge column
+    when ``charge_mode`` is ``rescale_max_z`` or ``drop``, so the element identity is
+    taken from the one-hot block via argmax over ``BH_ATOMIC_NUMBERS``.
+    """
+    if xh.dim() == 2 and xh.shape[1] == BH_NODE_FEATURE_WIDTH:
+        from oa_reactdiff.dataset.elements import BH_ATOMIC_NUMBERS
+
+        one_hot = xh[:, 3 : 3 + len(BH_ATOMIC_NUMBERS)]
+        idx = one_hot.argmax(dim=1).long().cpu().numpy()
+        return np.asarray(BH_ATOMIC_NUMBERS, dtype=np.int64)[idx]
+    return xh[:, -1].long().cpu().numpy()
+
+
+def xh2pmg(xh, atomic_numbers: Optional[Any] = None):
+    species = xh_atomic_numbers(xh) if atomic_numbers is None else atomic_numbers
     mol = Molecule(
-        species=xh[:, -1].long().cpu().numpy(),
+        species=species,
         coords=xh[:, :3].cpu().numpy(),
     )
     return mol

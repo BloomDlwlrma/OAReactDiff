@@ -145,6 +145,11 @@ def write_tmp_xyz(
     for ii in idx:
         st = TYPEMAP[ii]
         start_ind, end_ind = 0, 0
+        out = out_samples[ii]
+        # Infer the 12-element BH layout from the feature width; legacy 9-wide
+        # rows (3 pos + 5 one-hot + Z) keep the old Z-column path.
+        width = int(out.shape[1]) if hasattr(out, "shape") else None
+        n_elements = 12 if width == 16 else None
         for jj, natoms in enumerate(fragments_nodes[0]):
             _jj = jj + ex_ind
             xyzfile = f"{localpath}/{prefix}_{_jj}_{st}.xyz"
@@ -152,6 +157,7 @@ def write_tmp_xyz(
             write_single_xyz(
                 xyzfile,
                 natoms.item(),
-                out=out_samples[ii][start_ind:end_ind],
+                out=out[start_ind:end_ind],
+                n_elements=n_elements,
             )
             start_ind = end_ind

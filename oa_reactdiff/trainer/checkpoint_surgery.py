@@ -219,10 +219,12 @@ def build_target_state_dict(
     node_nfs: Optional[List[int]] = None,
     leftnet_kwargs: Optional[Dict[str, Any]] = None,
     charge_mode: str = DEFAULT_CHARGE_MODE,
-    seed: int = 0,
     strict: bool = True,
 ) -> Tuple[Dict[str, torch.Tensor], SurgeryReport]:
     """Resize the 24 vocab-dependent tensors and exact-match the 224 vocab-independent ones.
+
+    The resize is fully deterministic (verbatim copies + zero-init new hidden
+    units / new element columns), so no RNG seed is involved.
 
     Args:
         pretrained_state_dict: full ``checkpoint["state_dict"]`` from
@@ -355,6 +357,9 @@ class _ReferenceModel(nn.Module):
         kwargs.setdefault("single_layer_output", True)
         kwargs.setdefault("object_aware", True)
         self.ddpm.dynamics.model = LEFTNet(**kwargs)
+        # Schedule buffers present in pretrained-ts1x-diff.ckpt (cosine T=5000 and
+        # sampling polynomial_2 T=150).  They are copied verbatim from the checkpoint;
+        # these hardcoded values only shape the reference model's key inventory.
         self.ddpm.schedule = nn.Module()
         self.ddpm.schedule.gamma_module = PredefinedNoiseSchedule(
             noise_schedule="cosine", timesteps=5000, precision=1e-5

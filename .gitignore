@@ -135,3 +135,5 @@ wandb/
 *.xyz.tmp
 outputs/
 eval_outputs/
+lightning_logs/
+checkpoint/

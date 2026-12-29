@@ -102,7 +102,12 @@ class EMACallback(Callback):
             param.data.copy_(c_param.data)
 
     def copy_to(self, shadow_parameters, parameters):
-        "Copy current parameters into given collection of parameters."
+        """Copy current parameters into given collection of parameters.
+
+        Copies all parameters unconditionally: during Arm B encoder warmup the
+        LEFTNet backbone has ``requires_grad=False`` but its EMA weights should
+        still be used for validation, and EMA updates keep updating all parameters
+        regardless of ``requires_grad``.
+        """
         for s_param, param in zip(shadow_parameters, parameters):
-            if param.requires_grad:
-                param.data.copy_(s_param.data)
+            param.data.copy_(s_param.data)
