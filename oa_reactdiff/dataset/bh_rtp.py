@@ -1,30 +1,37 @@
 """Shared ``bh_rtp.v1`` paired (R, TS, P) reaction dataset for OAReactDiff.
 
-On-disk layout (produced externally by the ``bh_rtp.v1`` builder; binaries gitignored)::
+On-disk layout (produced by the real ``bh_rtp.v1`` builder; binaries gitignored)::
 
     <data_dir>/
-      manifest.json            # schema/version, split counts, per-file sha256, provenance
-      reactions.parquet        # one row per reaction (see REQUIRED_COLUMNS)
-      train.npz  val.npz  test.npz    # OR  splits/{train,val,test}_coords.npz
+      manifest.json            # schema, ts_class_to_id, splits, files->{path: {sha256, bytes}}
+      reactions.parquet        # one row per reaction (36+ columns)
+      splits/{train,val,test}_coords.npz   # Ragged CSR float32 coordinates
 
-Each split ``.npz`` is Ragged-CSR float32 with keys:
+Builder split ``.npz`` arrays (observed on the real 10-seed pilot output):
 
-* ``ptr`` ``int64 (K + 1)``           CSR atom offsets
-* ``num_atoms`` ``int32 (K,)``        N_k = ptr[k+1] - ptr[k] (identical for R/TS/P)
-* ``atomic_numbers`` ``int16 (M,)``   atomic number Z in the 12-element bh vocabulary
-* ``pos_r``, ``pos_ts``, ``pos_p``    ``float32 (M, 3)`` zero-COM, 1:1 atom-mapped,
+* ``ptr`` ``int64 (K + 1)``           CSR atom offsets (num_atoms = diff(ptr))
+* ``atomic_numbers`` ``int16 (M,)``   atomic number Z in the 12-element BH vocabulary
+* ``r_pos``, ``ts_pos``, ``p_pos``    ``float32 (M, 3)`` zero-COM, 1:1 atom-mapped,
                                       Kabsch-aligned coordinates
-* ``total_charge`` ``int8 (K,)``      net molecular charge (-> ``condition``)
-* ``multiplicity`` ``int8 (K,)``
-* ``single_fragment`` ``int8 (K,)``
+* ``component_mask`` ``int8 (M,)``    component label per atom (0 = core complex)
+* ``reactive_mask`` ``uint8 (M,)``    1 for reaction-core atoms
+* ``atom_formal_charge_r``, ``atom_formal_charge_p`` ``int8 (M,)`` (optional)
 
-The loader supports two split-file naming conventions at the config boundary
-(:func:`resolve_split_npz_paths`) and keeps the locked zero-leakage ``116/19/11``
-ligand-grouped split unchanged: it never reshuffles or re-splits rows.  It refuses
-to load any file whose sha256 does not match ``manifest.json``.
+The legacy proposal names (``num_atoms``, ``pos_r``/``pos_ts``/``pos_p``, ``total_charge``
+etc. in the npz) are still accepted so earlier unit fixtures keep working.
 
-The loader is intentionally lightweight at import time (numpy only) so it can be
-imported before PyTorch/PyG are available.
+``reactions.parquet`` (real builder) columns include: ``reaction_id, split,
+ts_class, ts_class_id, n_atoms, total_charge, multiplicity, endpoint_tier,
+is_double_ended_complete, dative_edges_json`` (atom-index pairs, e.g.
+``[[36, 37], [37, 38]]``), ``reactive_atom_count``, ``component_mask_counts_json``
+(JSON dict of counts, NOT a per-atom mask -- the per-atom masks are read from the
+npz ``reactive_mask`` / ``component_mask`` arrays).
+
+The loader preserves the manifest split order (never reshuffles or re-splits) and
+validates sha256 against ``manifest["files"]``.  A split with zero reactions may be
+absent from disk; constructing that split raises ``BHRtpSplitMissingError`` (a
+subclass of ``FileNotFoundError``) unless ``allow_missing_split=True``, in which
+case an empty dataset is returned.
 """
 from __future__ import annotations
 
@@ -33,7 +40,7 @@ import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -51,45 +58,8 @@ BH_SPLITS: Tuple[str, ...] = ("train", "val", "test")
 EXPECTED_SPLIT_TS_COUNTS: Dict[str, int] = {"train": 1642, "val": 301, "test": 250}
 EXPECTED_LIGAND_SPLIT_COUNTS: Dict[str, int] = {"train": 116, "val": 19, "test": 11}
 
-# Optional / recommended manifest + reactions.parquet columns (from the bh_rtp.v1 proposal).
-# Missing optional manifest columns are handled with explicit defaults; the positional
-# chemistry columns below are validated when present.
-REQUIRED_MANIFEST_COLUMNS: Tuple[str, ...] = (
-    "reaction_id",
-    "split",
-    "ts_class",
-    "n_atoms",
-    "total_charge",
-)
-OPTIONAL_MANIFEST_COLUMNS: Tuple[str, ...] = (
-    "ts_class_id",
-    "graph_id",
-    "paired_graph_id",
-    "ligand_id",
-    "ligand_class",
-    "dative_edges_json",
-    "reactive_atom_indexes",
-    "reactive_atom_detail_json",
-    "pairing_tier",
-    "endpoint_tier",
-    "is_double_ended_complete",
-    "component_mask",
-    "endpoint_provenance_r",
-    "endpoint_provenance_p",
-    "kabsch_rmsd_r_ts",
-    "kabsch_rmsd_p_ts",
-    "smiles_r",
-    "smiles_ts",
-    "smiles_p",
-    "leaving_group",
-    "base_species",
-    "zero_arrows_verified",
-    "opt_conv_tier",
-    "ts_status",
-    "dataset_gate",
-)
-
-# Canonical TS class vocabulary (5 bh-pilot elementary steps).
+# Canonical TS class vocabulary (5 bh-pilot elementary steps) and the builder's
+# canonical ``ts_class_to_id`` mapping (NOT the order of BH_TS_CLASSES).
 BH_TS_CLASSES: Tuple[str, ...] = (
     "OA-TS",
     "DEP-TS-MTBD",
@@ -97,12 +67,19 @@ BH_TS_CLASSES: Tuple[str, ...] = (
     "RE-TS",
     "BHE-TS",
 )
-_BH_DEFAULT_TS_CLASS_MAP: Dict[str, int] = {
-    name: idx for idx, name in enumerate(BH_TS_CLASSES)
+BH_TS_CLASS_TO_ID: Dict[str, int] = {
+    "OA-TS": 0,
+    "RE-TS": 1,
+    "DEP-TS-MTBD": 2,
+    "DEP-TS-tBuO": 3,
+    "BHE-TS": 4,
 }
+_BH_DEFAULT_TS_CLASS_MAP: Dict[str, int] = dict(BH_TS_CLASS_TO_ID)
 
-# Endpoint-tier ordering: index 0 = highest-quality / most complete double-ended pair.
+# Endpoint-tier registry: index 0 = complete double-ended pair.  ``xtb_relaxed_from_xtb_ts``
+# is the real builder's tier for same-PES xTB push-off relaxed endpoints.
 BH_ENDPOINT_TIERS: Tuple[str, ...] = (
+    "xtb_relaxed_from_xtb_ts",
     "double_ended",
     "single_ended",
     "ts_only",
@@ -111,9 +88,20 @@ _BH_DEFAULT_ENDPOINT_TIER_MAP: Dict[str, int] = {
     name: idx for idx, name in enumerate(BH_ENDPOINT_TIERS)
 }
 
+# npz array name aliases: canonical builder name <- legacy alias.
+_NPZ_COORD_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "r_pos": ("r_pos", "pos_r"),
+    "ts_pos": ("ts_pos", "pos_ts"),
+    "p_pos": ("p_pos", "pos_p"),
+}
+
 
 class BHRtpSchemaError(ValueError):
     """Raised when a bh_rtp.v1 manifest/split file violates the schema or sha256."""
+
+
+class BHRtpSplitMissingError(FileNotFoundError):
+    """Raised when a split has no on-disk file (e.g. an empty/not-yet-built split)."""
 
 
 def resolve_split_npz_paths(
@@ -126,18 +114,18 @@ def resolve_split_npz_paths(
     Supported layouts:
 
     * ``"flat"``: ``<data_dir>/{split}.npz``
-    * ``"splits_dir"``: ``<data_dir>/splits/{split}_coords.npz``
+    * ``"splits_dir"``: ``<data_dir>/splits/{split}_coords.npz`` (real builder)
     * ``"split_npz"``: ``<data_dir>/splits/{split}.npz``
     * ``"auto"`` (default): picks the first existing candidate in the order
-      flat / splits/{split}_coords.npz / splits/{split}.npz.
+      splits/{split}_coords.npz / flat / splits/{split}.npz.
 
-    Raises ``FileNotFoundError`` if no candidate exists.
+    Raises ``BHRtpSplitMissingError`` (subclass of ``FileNotFoundError``) if none exists.
     """
     root = Path(data_dir)
     if split_layout == "auto":
         candidates = [
-            root / f"{split}.npz",
             root / "splits" / f"{split}_coords.npz",
+            root / f"{split}.npz",
             root / "splits" / f"{split}.npz",
             root / f"{split}_coords.npz",
         ]
@@ -154,7 +142,7 @@ def resolve_split_npz_paths(
     for candidate in candidates:
         if candidate.is_file():
             return candidate
-    raise FileNotFoundError(
+    raise BHRtpSplitMissingError(
         f"No {split} split .npz found under {root}; tried {[str(c) for c in candidates]}"
     )
 
@@ -184,12 +172,11 @@ def _manifest_checksums(manifest: Dict[str, Any]) -> Dict[str, str]:
 
 
 def _lookup_checksum(checksums: Dict[str, str], path: Path, root: Path) -> Optional[str]:
-    keys = [
-        path.name,
-        str(path.relative_to(root)).replace(os.sep, "/"),
-        f"splits/{path.name}",
-        "reactions.parquet" if path.name == "reactions.parquet" else path.name,
-    ]
+    try:
+        rel = str(path.relative_to(root)).replace(os.sep, "/")
+    except ValueError:
+        rel = path.name
+    keys = [path.name, rel, f"splits/{path.name}", path.stem]
     for key in keys:
         if key in checksums:
             return checksums[key]
@@ -232,7 +219,7 @@ def _manifest_file_entry(manifest: Dict[str, Any], path: Path, root: Path) -> Op
     files = manifest.get("files")
     if not isinstance(files, dict):
         return None
-    for key in (path.name, str(path.relative_to(root)).replace(os.sep, "/")):
+    for key in (path.name, str(path.relative_to(root)).replace(os.sep, "/"), path.stem):
         value = files.get(key)
         if isinstance(value, dict):
             return value
@@ -324,6 +311,16 @@ def _parse_int_list(value: Any) -> List[int]:
     return []
 
 
+def _parse_edge_list(value: Any) -> List[Any]:
+    """Parse a JSON edge list (e.g. ``dative_edges_json`` atom-index pairs)."""
+    parsed = _json_cell(value)
+    if parsed is None:
+        return []
+    if isinstance(parsed, (list, tuple)):
+        return list(parsed)
+    return [parsed]
+
+
 @dataclass
 class BhReactionRecord:
     """Parsed per-reaction metadata exposed alongside the collated tensors."""
@@ -336,7 +333,7 @@ class BhReactionRecord:
     total_charge: int
     multiplicity: int = 1
     single_fragment: int = 0
-    endpoint_tier: str = "double_ended"
+    endpoint_tier: str = "xtb_relaxed_from_xtb_ts"
     is_double_ended_complete: bool = True
     dative_edges: List[Any] = field(default_factory=list)
     reactive_mask: List[bool] = field(default_factory=list)
@@ -352,15 +349,17 @@ class ProcessedBHReaction:
     (identical layout to ``BaseDataset`` subclasses so ``BaseDataset.collate_fn``
     works unchanged), plus per-reaction metadata:
 
-    * ``ts_class_id`` ``int`` (0..4)
-    * ``reactive_mask`` ``bool (3N,)`` (``True`` for reaction-core atoms, repeated on
-      each fragment)
-    * ``component_mask`` ``int (3N,)`` (0 for atoms in the primary reactive complex,
-      1.. for spectator / counter-ion fragments, repeated on each fragment)
-    * ``dative_edges_json`` ``str`` (JSON-encoded atomic-number-pair list)
+    * ``ts_class_id`` ``int`` (canonical 0..4: OA-TS=0, RE-TS=1, DEP-TS-MTBD=2,
+      DEP-TS-tBuO=3, BHE-TS=4)
+    * ``reactive_mask`` ``bool (3N,)`` (from the npz ``reactive_mask``, repeated on each
+      fragment)
+    * ``component_mask`` ``int64 (3N,)`` (from the npz ``component_mask``, repeated on
+      each fragment; 0 = core complex)
+    * ``dative_edges_json`` ``str`` (JSON-encoded atom-index pair list from
+      ``reactions.parquet`` ``dative_edges_json``)
     * ``endpoint_tier`` ``int`` (index into ``BH_ENDPOINT_TIERS``)
+    * ``endpoint_tier_name`` ``str`` (verbatim manifest value)
     * ``is_double_ended_complete`` ``bool``
-    * ``reaction_id`` (kept on the record; not collated)
     """
 
     def __init__(
@@ -378,6 +377,7 @@ class ProcessedBHReaction:
         endpoint_tier_map: Optional[Dict[str, int]] = None,
         selected_indices: Optional[Sequence[int]] = None,
         return_metadata: bool = True,
+        allow_missing_split: bool = False,
         **kwargs,
     ) -> None:
         import torch  # local import keeps numpy-only helpers importable
@@ -392,58 +392,112 @@ class ProcessedBHReaction:
         self.center = center
         self.device = torch.device(device)
         self.return_metadata = return_metadata
-        self.ts_class_map = ts_class_map or _BH_DEFAULT_TS_CLASS_MAP
-        self.endpoint_tier_map = endpoint_tier_map or _BH_DEFAULT_ENDPOINT_TIER_MAP
         self.n_fragments = 3
+        self.missing_split = False
+        self.endpoint_tier_map = dict(endpoint_tier_map) if endpoint_tier_map is not None else dict(_BH_DEFAULT_ENDPOINT_TIER_MAP)
 
         self.manifest = _load_manifest(self.data_dir)
+        # Manifest's ts_class_to_id (real builder) takes precedence over the default.
+        manifest_ts_map = self._manifest_ts_class_map()
+        self.ts_class_map = dict(ts_class_map) if ts_class_map is not None else (
+            manifest_ts_map or _BH_DEFAULT_TS_CLASS_MAP
+        )
         self._validate_manifest_split_counts()
+        self.table = _read_manifest_table(self.data_dir)
         if strict_sha256:
-            manifest_path = self.data_dir / "manifest.json"
-            checksums = _manifest_checksums(self.manifest)
-            if _lookup_checksum(checksums, manifest_path, self.data_dir) is not None:
-                _check_sha256(manifest_path, self.manifest, self.data_dir)
+            for candidate in [
+                self.data_dir / "reactions.parquet",
+                self.data_dir / "reactions.jsonl",
+                self.data_dir / "reactions.csv",
+            ]:
+                if candidate.is_file():
+                    _check_sha256(candidate, self.manifest, self.data_dir)
+                    break
 
-        self.npz_path = resolve_split_npz_paths(self.data_dir, split, split_layout)
+        self._rows = [row for row in self.table if str(row.get("split", "")) == self.split]
+        self._validate_manifest_counts_against_rows()
+        try:
+            self.npz_path = resolve_split_npz_paths(self.data_dir, split, split_layout)
+        except BHRtpSplitMissingError:
+            n_declared = self._declared_split_count(self.split)
+            expected_rows = n_declared if n_declared is not None else len(self._rows)
+            if len(self._rows) == 0 and expected_rows == 0 and allow_missing_split:
+                # Empty / not-yet-built split: return an empty dataset.
+                self.missing_split = True
+                self.npz_path = None
+                self.arrays = {}
+                self.n_samples = 0
+                self._selection = []
+                self.data = {
+                    **{
+                        f"{name}_{frag}": []
+                        for frag in range(3)
+                        for name in ("size", "pos", "one_hot", "charge", "mask")
+                    },
+                    "condition": [],
+                }
+                if self.return_metadata:
+                    for k in (
+                        "ts_class_id",
+                        "reactive_mask",
+                        "component_mask",
+                        "dative_edges_json",
+                        "endpoint_tier",
+                        "endpoint_tier_name",
+                        "is_double_ended_complete",
+                    ):
+                        self.data[k] = []
+                self.records = []
+                return
+            raise
+
         if strict_sha256:
             _check_sha256(self.npz_path, self.manifest, self.data_dir)
-        parquet_candidates = [
-            self.data_dir / "reactions.parquet",
-            self.data_dir / "reactions.jsonl",
-            self.data_dir / "reactions.csv",
-        ]
-        if strict_sha256:
-            for candidate in parquet_candidates:
-                if candidate.is_file() and _lookup_checksum(
-                    _manifest_checksums(self.manifest), candidate, self.data_dir
-                ) is not None:
-                    _check_sha256(candidate, self.manifest, self.data_dir)
-
         self.arrays = self._load_split_npz(self.npz_path, strict_schema)
         self.n_samples = int(self.arrays["num_atoms"].shape[0])
-        self._rows = self._load_rows_for_split(self.n_samples, strict_schema)
-
+        if len(self._rows) != self.n_samples:
+            raise BHRtpSchemaError(
+                f"reactions table has {len(self._rows)} rows for split {self.split!r} "
+                f"but {self.npz_path} has {self.n_samples} reactions (order must match)"
+            )
         if selected_indices is not None:
             self._selection = [int(i) for i in selected_indices]
         else:
             self._selection = list(range(self.n_samples))
-
-        # Eagerly build per-sample torch tensors (same storage pattern as BaseDataset).
         self._build_tensors()
 
-    # ------------------------------------------------------------------ validation
-    def _validate_manifest_split_counts(self) -> None:
-        """Refuse a manifest that reports empty splits or non-zero ligand leakage.
+    # ------------------------------------------------------------------ manifest helpers
+    def _manifest_ts_class_map(self) -> Optional[Dict[str, int]]:
+        mapping = self.manifest.get("ts_class_to_id")
+        if isinstance(mapping, dict) and mapping:
+            return {str(k): int(v) for k, v in mapping.items()}
+        return None
 
-        The loader never reshuffles or re-partitions: zero-leakage ``116/19/11``
-        ligand splits are produced by the ``bh_rtp.v1`` builder and verified here
-        against the manifest's own quality gates.
-        """
-        declared = self.manifest.get("split_counts")
-        if isinstance(declared, dict):
-            for split in BH_SPLITS:
-                if split in declared and int(declared[split]) <= 0:
-                    raise BHRtpSchemaError(f"Empty declared split {split}")
+    def _declared_split_count(self, split: str) -> Optional[int]:
+        splits = self.manifest.get("splits") or {}
+        if isinstance(splits, dict):
+            rc = splits.get("reaction_counts")
+            if isinstance(rc, dict) and split in rc:
+                return int(rc[split])
+        return None
+
+    def _validate_manifest_split_counts(self) -> None:
+        """Refuse a manifest that reports non-zero cross-split ligand leakage."""
+        splits = self.manifest.get("splits") or {}
+        if isinstance(splits, dict):
+            overlap = splits.get("cross_split_ligand_overlap")
+            if isinstance(overlap, dict):
+                for pair, value in overlap.items():
+                    if isinstance(value, (int, np.integer)) and int(value) != 0:
+                        raise BHRtpSchemaError(
+                            f"Manifest reports non-zero cross-split ligand overlap "
+                            f"({pair}={value})"
+                        )
+            total_overlap = splits.get("total_cross_split_overlap")
+            if isinstance(total_overlap, (int, np.integer)) and int(total_overlap) != 0:
+                raise BHRtpSchemaError(
+                    f"Manifest reports non-zero total cross-split overlap: {total_overlap}"
+                )
         quality = self.manifest.get("quality_gates") or {}
         if isinstance(quality, dict):
             leakage = quality.get("ligand_leakage")
@@ -452,15 +506,44 @@ class ProcessedBHReaction:
                     f"Manifest reports non-zero ligand leakage: {leakage}"
                 )
 
+    def _validate_manifest_counts_against_rows(self) -> None:
+        splits = self.manifest.get("splits") or {}
+        rc = splits.get("reaction_counts") if isinstance(splits, dict) else None
+        if isinstance(rc, dict):
+            for split, value in rc.items():
+                n_rows = sum(1 for row in self.table if str(row.get("split", "")) == split)
+                if int(value) != n_rows:
+                    raise BHRtpSchemaError(
+                        f"manifest splits.reaction_counts[{split}]={value} != rows "
+                        f"in reactions table ({n_rows})"
+                    )
+        counts = self.manifest.get("counts") or {}
+        if isinstance(counts, dict) and isinstance(counts.get("total_rows"), int):
+            if int(counts["total_rows"]) != len(self.table):
+                raise BHRtpSchemaError(
+                    f"manifest counts.total_rows={counts['total_rows']} != "
+                    f"reactions table rows={len(self.table)}"
+                )
+
+    # ------------------------------------------------------------------ npz validation
     @staticmethod
     def _load_split_npz(path: Path, strict_schema: bool) -> Dict[str, np.ndarray]:
         with np.load(path, allow_pickle=False) as f:
             arrays = {k: np.asarray(f[k]) for k in f.files}
-        required = ("ptr", "num_atoms", "atomic_numbers", "pos_r", "pos_ts", "pos_p")
-        missing = [k for k in required if k not in arrays]
-        if missing:
-            raise BHRtpSchemaError(f"{path} is missing required arrays: {missing}")
+        # Normalize coordinate alias names to canonical builder names.
+        for canonical, aliases in _NPZ_COORD_ALIASES.items():
+            if canonical not in arrays:
+                for alias in aliases:
+                    if alias in arrays:
+                        arrays[canonical] = arrays[alias]
+                        break
+        if "ptr" not in arrays:
+            raise BHRtpSchemaError(f"{path} is missing required array 'ptr'")
         ptr = arrays["ptr"]
+        if ptr.ndim != 1 or ptr.size < 1:
+            raise BHRtpSchemaError(f"{path}: ptr must be a 1-D array with >= 1 element")
+        if "num_atoms" not in arrays:
+            arrays["num_atoms"] = np.diff(ptr).astype(np.int32)
         num_atoms = arrays["num_atoms"]
         if ptr.shape != (num_atoms.shape[0] + 1,):
             raise BHRtpSchemaError(
@@ -468,12 +551,15 @@ class ProcessedBHReaction:
             )
         if int(ptr[0]) != 0 or int(ptr[-1]) != int(num_atoms.sum()):
             raise BHRtpSchemaError("ptr must start at 0 and end at sum(num_atoms)")
-        for key in ("pos_r", "pos_ts", "pos_p"):
-            if arrays[key].shape != (int(ptr[-1]), 3):
+        n_total = int(ptr[-1])
+        for key in ("r_pos", "ts_pos", "p_pos"):
+            if key not in arrays:
+                raise BHRtpSchemaError(f"{path} is missing required coordinate array {key!r}")
+            if arrays[key].shape != (n_total, 3):
                 raise BHRtpSchemaError(
-                    f"{key} shape {arrays[key].shape} != ({int(ptr[-1])}, 3)"
+                    f"{key} shape {arrays[key].shape} != ({n_total}, 3)"
                 )
-        if arrays["atomic_numbers"].shape != (int(ptr[-1]),):
+        if arrays.get("atomic_numbers") is None or arrays["atomic_numbers"].shape != (n_total,):
             raise BHRtpSchemaError("atomic_numbers shape mismatch")
         unknown = sorted(
             set(int(z) for z in np.unique(arrays["atomic_numbers"]))
@@ -481,35 +567,10 @@ class ProcessedBHReaction:
         )
         if unknown:
             raise BHRtpSchemaError(f"Unknown atomic numbers in {path}: {unknown}")
+        for key in ("reactive_mask", "component_mask"):
+            if key in arrays and arrays[key].shape != (n_total,):
+                raise BHRtpSchemaError(f"{key} shape {arrays[key].shape} != ({n_total},)")
         return arrays
-
-    def _load_rows_for_split(self, n_samples: int, strict_schema: bool) -> List[Dict[str, Any]]:
-        table = _read_manifest_table(self.data_dir)
-        if isinstance(self.manifest.get("num_reactions"), int):
-            declared = int(self.manifest["num_reactions"])
-            if declared != len(table):
-                raise BHRtpSchemaError(
-                    f"manifest num_reactions={declared} != reactions table rows={len(table)}"
-                )
-        rows = [row for row in table if str(row.get("split", "")) == self.split]
-        if len(rows) != n_samples:
-            raise BHRtpSchemaError(
-                f"reactions table has {len(rows)} rows for split {self.split!r} "
-                f"but {self.npz_path} has {n_samples} reactions (order must match "
-                "manifest.json reaction_ids)"
-            )
-        # Preserve the exact manifest order (no reshuffle): if manifest carries an
-        # explicit reaction_ids list for this split, verify agreement.
-        declared_ids = self.manifest.get("reaction_ids")
-        if isinstance(declared_ids, dict) and isinstance(declared_ids.get(self.split), list):
-            expected_ids = [str(x) for x in declared_ids[self.split]]
-            actual_ids = [str(row.get("reaction_id")) for row in rows]
-            if expected_ids != actual_ids:
-                raise BHRtpSchemaError(
-                    "reactions.parquet row order does not match manifest.json reaction_ids "
-                    f"for split {self.split!r}"
-                )
-        return rows
 
     # ------------------------------------------------------------------ tensors
     def _build_tensors(self) -> None:
@@ -519,10 +580,18 @@ class ProcessedBHReaction:
         ptr = arrays["ptr"].astype(np.int64)
         atomic_numbers = arrays["atomic_numbers"].astype(np.int64)
         pos_by_fragment = {
-            0: arrays["pos_r"].astype(np.float32),
-            1: arrays["pos_ts"].astype(np.float32),
-            2: arrays["pos_p"].astype(np.float32),
+            0: arrays["r_pos"].astype(np.float32),
+            1: arrays["ts_pos"].astype(np.float32),
+            2: arrays["p_pos"].astype(np.float32),
         }
+        npz_reactive = arrays.get("reactive_mask")
+        if npz_reactive is not None:
+            npz_reactive = npz_reactive.astype(bool)
+        npz_component = arrays.get("component_mask")
+        if npz_component is not None:
+            npz_component = npz_component.astype(np.int64)
+        npz_total_charge = arrays.get("total_charge")
+
         self.data: Dict[str, Any] = {
             f"{name}_{frag}": [] for frag in range(3) for name in ("size", "pos", "one_hot", "charge", "mask")
         }
@@ -542,15 +611,15 @@ class ProcessedBHReaction:
             one_hot = features[:, :-1].long()
             charge = features[:, -1:].to(self.device)
 
-            total_charge = int(row.get("total_charge", arrays["total_charge"][sample_idx]))
+            total_charge = self._row_total_charge(row, npz_total_charge, sample_idx)
             condition = torch.tensor([[float(total_charge)]], dtype=torch.float32, device=self.device)
 
-            reactive_mask = self._row_reactive_mask(row, n)
-            component_mask = self._row_component_mask(row, n)
+            reactive_mask = self._row_reactive_mask(row, n, npz_reactive, start, end)
+            component_mask = self._row_component_mask(row, n, npz_component, start, end)
             ts_class = str(row.get("ts_class", BH_TS_CLASSES[0]))
             ts_class_id = self._row_ts_class_id(row, ts_class)
-            endpoint_tier = str(row.get("endpoint_tier", "double_ended"))
-            endpoint_tier_id = self._row_endpoint_tier_id(row, endpoint_tier)
+            endpoint_tier = str(row.get("endpoint_tier", "xtb_relaxed_from_xtb_ts"))
+            endpoint_tier_id = self._row_endpoint_tier_id(endpoint_tier)
             dative_edges = self._row_dative_edges(row)
             is_double_ended = self._row_is_double_ended(row, endpoint_tier)
 
@@ -586,6 +655,7 @@ class ProcessedBHReaction:
                 self.data.setdefault("endpoint_tier", []).append(
                     torch.tensor(endpoint_tier_id, dtype=torch.long, device=self.device)
                 )
+                self.data.setdefault("endpoint_tier_name", []).append(endpoint_tier)
                 self.data.setdefault("is_double_ended_complete", []).append(
                     torch.tensor(bool(is_double_ended), dtype=torch.bool, device=self.device)
                 )
@@ -599,7 +669,13 @@ class ProcessedBHReaction:
                     n_atoms=n,
                     total_charge=total_charge,
                     multiplicity=int(row.get("multiplicity", 1) or 1),
-                    single_fragment=int(row.get("single_fragment", 0) or 0),
+                    single_fragment=int(
+                        row.get(
+                            "single_fragment",
+                            int(_parse_bool(row.get("is_single_fragment_r"), False))
+                            and int(_parse_bool(row.get("is_single_fragment_p"), False)),
+                        )
+                    ),
                     endpoint_tier=endpoint_tier,
                     is_double_ended_complete=bool(is_double_ended),
                     dative_edges=dative_edges,
@@ -607,13 +683,30 @@ class ProcessedBHReaction:
                     component_mask=component_mask,
                     extra={
                         "ligand_id": row.get("ligand_id"),
-                        "graph_id": row.get("graph_id"),
+                        "ligand_class": row.get("ligand_class"),
+                        "graph_id": row.get("source_graph_id", row.get("graph_id")),
                         "ts_class": ts_class,
+                        "active_bond_pairs": _parse_edge_list(row.get("active_bond_pairs_json")),
+                        "component_mask_counts": _json_cell(row.get("component_mask_counts_json")),
                     },
                 )
             )
 
-    def _row_reactive_mask(self, row: Dict[str, Any], n: int) -> List[bool]:
+    def _row_total_charge(self, row: Dict[str, Any], npz_total_charge, sample_idx: int) -> int:
+        if "total_charge" in row and row.get("total_charge") is not None:
+            return int(row["total_charge"])
+        if npz_total_charge is not None:
+            return int(npz_total_charge[sample_idx])
+        return 0
+
+    def _row_reactive_mask(
+        self, row: Dict[str, Any], n: int, npz_reactive, start: int, end: int
+    ) -> List[bool]:
+        """Reactive mask from npz ``reactive_mask`` (preferred) or row indices."""
+        if npz_reactive is not None:
+            mask = npz_reactive[start:end].astype(bool).tolist()
+            if len(mask) == n:
+                return mask
         mask = [False] * n
         for idx in _parse_int_list(row.get("reactive_atom_indexes")):
             if 0 <= idx < n:
@@ -624,7 +717,14 @@ class ProcessedBHReaction:
                 )
         return mask
 
-    def _row_component_mask(self, row: Dict[str, Any], n: int) -> List[int]:
+    def _row_component_mask(
+        self, row: Dict[str, Any], n: int, npz_component, start: int, end: int
+    ) -> List[int]:
+        """Component labels from npz ``component_mask`` (preferred) or row list."""
+        if npz_component is not None:
+            labels = npz_component[start:end].astype(np.int64).tolist()
+            if len(labels) == n:
+                return labels
         parsed = _json_cell(row.get("component_mask"))
         if isinstance(parsed, (list, tuple)) and len(parsed) == n:
             return [int(x) for x in parsed]
@@ -639,23 +739,20 @@ class ProcessedBHReaction:
                 pass
         return int(self.ts_class_map.get(ts_class, 0))
 
-    def _row_endpoint_tier_id(self, row: Dict[str, Any], endpoint_tier: str) -> int:
+    def _row_endpoint_tier_id(self, endpoint_tier: str) -> int:
         if endpoint_tier in self.endpoint_tier_map:
             return int(self.endpoint_tier_map[endpoint_tier])
         return 0
 
     def _row_dative_edges(self, row: Dict[str, Any]) -> List[Any]:
-        parsed = _json_cell(row.get("dative_edges_json"))
-        if parsed is None:
-            return []
-        if isinstance(parsed, list):
-            return parsed
-        return [parsed]
+        """Parse ``dative_edges_json`` (atom-index pairs as in the real builder)."""
+        return _parse_edge_list(row.get("dative_edges_json"))
 
     def _row_is_double_ended(self, row: Dict[str, Any], endpoint_tier: str) -> bool:
         if "is_double_ended_complete" in row:
             return _parse_bool(row.get("is_double_ended_complete"), default=False)
-        return endpoint_tier == "double_ended"
+        # xtb_relaxed_from_xtb_ts and double_ended are complete tiers by default.
+        return endpoint_tier in ("xtb_relaxed_from_xtb_ts", "double_ended")
 
     # ------------------------------------------------------------------ Dataset API
     def __len__(self) -> int:
@@ -697,6 +794,7 @@ class ProcessedBHReaction:
             metadata["endpoint_tier"] = torch.stack(
                 [x["endpoint_tier"].to(device) for x in batch], dim=0
             ).long()
+            metadata["endpoint_tier_name"] = [x["endpoint_tier_name"] for x in batch]
             metadata["is_double_ended_complete"] = torch.stack(
                 [x["is_double_ended_complete"].to(device) for x in batch], dim=0
             ).bool()
@@ -706,6 +804,9 @@ class ProcessedBHReaction:
             # metadata has length 3N (R, TS, P copies of the same N-atom mask).
             metadata["reactive_mask_fragments"] = [
                 _concat_fragment_metadata(batch, "reactive_mask", frag) for frag in range(3)
+            ]
+            metadata["component_mask_fragments"] = [
+                _concat_fragment_metadata(batch, "component_mask", frag) for frag in range(3)
             ]
         return representations, conditions, metadata
 
@@ -725,10 +826,12 @@ def _concat_fragment_metadata(batch: List[Dict[str, Any]], key: str, frag: int) 
 __all__ = [
     "BH_SPLITS",
     "BH_TS_CLASSES",
+    "BH_TS_CLASS_TO_ID",
     "BH_ENDPOINT_TIERS",
     "EXPECTED_SPLIT_TS_COUNTS",
     "EXPECTED_LIGAND_SPLIT_COUNTS",
     "BHRtpSchemaError",
+    "BHRtpSplitMissingError",
     "BhReactionRecord",
     "ProcessedBHReaction",
     "resolve_split_npz_paths",

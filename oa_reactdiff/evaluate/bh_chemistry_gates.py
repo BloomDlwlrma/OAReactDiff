@@ -6,8 +6,11 @@ gates operate purely on 3D coordinates + atomic numbers, using:
 
 * **Pd coordination sphere**: number and length of Pd contacts to donor atoms within
   ``[pd_min, pd_max]`` Angstrom, flagging over-coordination or short ''clash'' contacts.
-* **Dative edge sanity**: ``dative_edges_json`` entries are (donor Z, acceptor Z) pairs
-  or ``{src, dst, ...}`` dicts whose minimum distance is checked against a bond window.
+* **Dative edge sanity**: ``dative_edges_json`` entries from the real ``bh_rtp.v1``
+  builder are **atom-index pairs** (e.g. ``[[36, 37], [37, 38]]`` over the shared
+  1:1-ordered N atoms, 1 = TS fragment); each pair's distance is checked against a
+  dative-bond window.  ``{src, dst, ...}`` dicts and legacy element-symbol pairs are
+  also accepted (element pairs are skipped since they carry no indices).
 * **Reactive-core distance check**: pairwise distances among ``reactive_mask`` atoms.
 * **Minimum interatomic clash check**: any pair closer than element-class cutoffs.
 
