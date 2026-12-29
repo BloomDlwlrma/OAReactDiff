@@ -211,6 +211,13 @@ class DDPMModule(LightningModule):
             self.gradnorm_queue = utils.Queue()
             self.gradnorm_queue.add(3000)
 
+        # NaN step guard state: set by configure_gradient_clipping when it sees a
+        # non-finite grad_norm (grads zeroed -> the pending optimizer.step() is a
+        # no-op); read by EMACallback.on_train_batch_end (skip that step's EMA
+        # update); cleared at the start of the next backward pass.  Plain Python
+        # attr: not in state_dict/hparams.
+        self._skip_optimizer_step = False
+
         # Accumulators for PL 2.x `*_epoch_end` hooks (PL 1.x passed the list of
         # step outputs as an argument; PL 2.x passes none).
         self._val_step_outputs: List[Dict] = []
@@ -256,6 +263,20 @@ class DDPMModule(LightningModule):
     def _is_warmup_epoch(self, epoch: Optional[int] = None) -> bool:
         epoch = self.current_epoch if epoch is None else epoch
         return self.encoder_warmup_epochs > 0 and epoch < self.encoder_warmup_epochs
+
+    def backward(self, loss, *args, **kwargs) -> None:
+        """Clear the previous step's NaN-guard flag, then run the normal backward.
+
+        PL 2.4 runs, per optimizer step (and per accumulation batch for
+        `backward`): `training_step` -> `backward` -> `on_before_optimizer_step`
+        -> `configure_gradient_clipping` -> `optimizer.step` ->
+        `on_train_batch_end`.  Clearing `_skip_optimizer_step` here (before the
+        new step's `configure_gradient_clipping` can set it again) means the
+        flag stays visible to that step's `on_train_batch_end` (EMA skip) and is
+        never stale on the following step.
+        """
+        self._skip_optimizer_step = False
+        super().backward(loss, *args, **kwargs)
 
     def on_train_epoch_start(self) -> None:
         """Arm B encoder warmup: freeze backbone during warmup, then unfreeze."""
@@ -598,6 +619,25 @@ class DDPMModule(LightningModule):
         # Get current grad_norm
         params = [p for g in optimizer.param_groups for p in g["params"]]
         grad_norm = utils.get_grad_norm(params)
+
+        # NaN/Inf guard: `float('nan') > max_grad_norm` is False, so without this
+        # guard NaN grads reach AdamW (and EMACallback), permanently poisoning the
+        # weights.  Zero the grads and flag the step so the EMA update is skipped
+        # too; the pending `optimizer.step()` then sees grads None and is a no-op.
+        if not torch.isfinite(grad_norm):
+            n_params = sum(1 for p in params if p.grad is not None)
+            n_nonfinite = sum(
+                1
+                for p in params
+                if p.grad is not None and not torch.isfinite(p.grad).all()
+            )
+            optimizer.zero_grad(set_to_none=True)
+            self._skip_optimizer_step = True
+            print(
+                f"Warning: non-finite grad_norm ({float(grad_norm)}); zeroing gradients and "
+                f"skipping this optimizer step ({n_nonfinite}/{n_params} params non-finite)."
+            )
+            return
 
         # Lightning will handle the gradient clipping
         self.clip_gradients(

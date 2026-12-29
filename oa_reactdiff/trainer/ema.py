@@ -49,6 +49,10 @@ class EMACallback(Callback):
         batch_idx,
     ):
         "Update the stored parameters using a moving average"
+        # Skip the EMA update on a NaN-guarded step (zeroed grads, skipped
+        # optimizer step) so the shadow copy never absorbs non-finite weights.
+        if getattr(pl_module, "_skip_optimizer_step", False):
+            return
         # Update currently maintained parameters.
         self.ema.update(pl_module)
 

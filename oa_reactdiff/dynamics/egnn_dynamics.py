@@ -135,12 +135,12 @@ class EGNNDynamics(BaseDynamics):
             subgraph_mask=subgraph_mask[:, None],
         )
         vel = pos_final - pos
-        if torch.any(torch.isnan(vel)):
-            print("Warning: detected nan in pos, resetting EGNN output to randn.")
+        if not torch.isfinite(vel).all():
+            print("Warning: non-finite pos detected, resetting EGNN position output to randn.")
             vel = torch.randn_like(vel)
-        if torch.any(torch.isnan(vel)):
-            print("Warning: detected nan in h, resetting EGNN output to randn.")
-            h_final = torch.randn_like(h_final)
+        if not torch.isfinite(h_final).all():
+            print("Warning: non-finite h detected, resetting EGNN node output to zeros.")
+            h_final = torch.zeros_like(h_final)
 
         h_final = h_final[:, :-condition_dim]
 

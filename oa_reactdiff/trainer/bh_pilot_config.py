@@ -36,6 +36,11 @@ class ModelConfig:
     pos_grad: bool = False
     single_layer_output: bool = True
     object_aware: bool = True
+    # Transfer-time scale stabilizers (post-RCA Arm B NaN fix).  None is the
+    # exact identity: Arm C / Transition1x stay untouched.  Arm B sets
+    # deg_norm_ref=12.0 and pos_prjt_max_radius=3.0 (see arm_b_pretrained_transfer.yaml).
+    deg_norm_ref: Optional[float] = None
+    pos_prjt_max_radius: Optional[float] = None
 
 
 @dataclass
@@ -67,6 +72,11 @@ class OptimizerConfig:
 class TrainingConfig:
     arm: str = "compact_sparse_scratch"  # or "pretrained_transfer"
     max_epochs: int = 2000
+    # Resumable chunked training (owner policy: 200-epoch ceiling in chunks of
+    # min(50 epochs, 12h) with a convergence check between chunks).  Both default
+    # to None, which leaves the audited single-run behavior unchanged.
+    resume_from_checkpoint: Optional[str] = None
+    max_time: Optional[str] = None  # Lightning wall-clock cap, e.g. "12:00:00"
     batch_size: int = 1
     num_workers: int = 0
     gradient_clip: bool = True
@@ -115,13 +125,16 @@ class BhPilotConfig:
     @classmethod
     def from_dict(cls, raw: Dict[str, Any]) -> "BhPilotConfig":
         raw = dict(raw or {})
-        model = ModelConfig(**(raw.pop("model", None) or {}))
-        data = DataConfig(**(raw.pop("data", None) or {}))
-        optimizer = OptimizerConfig(**(raw.pop("optimizer", None) or {}))
-        training = TrainingConfig(**(raw.pop("training", None) or {}))
-        unknown = set(raw) - set()
+        unknown = set(raw) - {"model", "data", "optimizer", "training"}
         if unknown:
             raise ValueError(f"Unknown top-level config sections: {sorted(unknown)}")
+        # `(raw.get(section) or {})` treats explicit `section: null` as an empty
+        # section; the previous `raw.pop(section, None)` form raised TypeError on
+        # the null sections emitted by `to_yaml_text()`/`asdict`.
+        model = ModelConfig(**(raw.get("model") or {}))
+        data = DataConfig(**(raw.get("data") or {}))
+        optimizer = OptimizerConfig(**(raw.get("optimizer") or {}))
+        training = TrainingConfig(**(raw.get("training") or {}))
         return cls(model=model, data=data, optimizer=optimizer, training=training)
 
     @classmethod

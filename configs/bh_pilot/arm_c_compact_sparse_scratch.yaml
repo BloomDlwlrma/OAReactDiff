@@ -8,6 +8,8 @@ model:
   num_radial: 96
   in_hidden_channels: 8
   cutoff_angstrom: 10.0
+  deg_norm_ref: null
+  pos_prjt_max_radius: null
 
 data:
   data_directory: data/bh_pilot_rtp_v1

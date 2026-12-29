@@ -607,6 +607,8 @@ class LEFTNet(torch.nn.Module):
         for_conf: bool = False,
         ff: bool = False,
         object_aware: bool = True,
+        deg_norm_ref: Optional[float] = None,
+        pos_prjt_max_radius: Optional[float] = None,
         **kwargs,
     ):
         super(LEFTNet, self).__init__()
@@ -621,6 +623,13 @@ class LEFTNet(torch.nn.Module):
         self.for_conf = for_conf
         self.ff = ff
         self.object_aware = object_aware
+        # Optional transfer-time scale normalizers (plain float attributes; no
+        # parameters/buffers, so the state_dict inventory is unchanged).  Both
+        # default to None, which is the exact identity (Transition1x path).
+        self.deg_norm_ref = float(deg_norm_ref) if deg_norm_ref is not None else None
+        self.pos_prjt_max_radius = (
+            float(pos_prjt_max_radius) if pos_prjt_max_radius is not None else None
+        )
 
         self.embedding = nn.Linear(in_hidden_channels, hidden_channels)
         self.embedding_out = nn.Linear(hidden_channels, in_hidden_channels)
@@ -806,10 +815,20 @@ class LEFTNet(torch.nn.Module):
         rbounds = 0.5 * (torch.cos(dist * pi / self.cutoff) + 1.0)
         f = rbounds.unsqueeze(-1) * f
 
-        # init node features
-        s = self.neighbor_emb(h, z_emb, edge_index, f)
+        # Optional per-target-node degree normalization (identity when deg <= ref,
+        # and completely skipped when deg_norm_ref is None).
+        deg_scale = None
+        if self.deg_norm_ref is not None:
+            tot_deg = torch.bincount(j, minlength=pos.size(0)).to(f.dtype).clamp(min=1.0)
+            deg_scale = (self.deg_norm_ref / tot_deg).clamp(max=1.0)
+            f_for_emb = f * deg_scale[j].unsqueeze(-1)
+        else:
+            f_for_emb = f
 
-        NE1 = self.s2v(s, coord_diff.unsqueeze(-1), edge_index, f)
+        # init node features
+        s = self.neighbor_emb(h, z_emb, edge_index, f_for_emb)
+
+        NE1 = self.s2v(s, coord_diff.unsqueeze(-1), edge_index, f_for_emb)
         scalrization1 = torch.sum(NE1[i].unsqueeze(2) * frame.unsqueeze(-1), dim=1)
         scalrization2 = torch.sum(NE1[j].unsqueeze(2) * frame.unsqueeze(-1), dim=1)
         if self.reflect_equiv:
@@ -853,6 +872,12 @@ class LEFTNet(torch.nn.Module):
         )
 
         pos_prjt = torch.sum(pos_frame.unsqueeze(-1) * nodeframe, dim=1)
+        if self.pos_prjt_max_radius is not None:
+            # Smoothly bound the COM radius to the Transition1x training range;
+            # near-identity for |pos_prjt| << max and equivariance-preserving.
+            pos_prjt = self.pos_prjt_max_radius * torch.tanh(
+                pos_prjt / self.pos_prjt_max_radius
+            )
 
         vec = torch.zeros(s.size(0), 3, s.size(1), device=s.device)
         gradient = torch.zeros(s.size(0), 3, device=s.device)
@@ -875,6 +900,9 @@ class LEFTNet(torch.nn.Module):
                 coord_diff,
                 coord_cross,
             )
+            if deg_scale is not None:
+                dx = dx * deg_scale.unsqueeze(-1)
+                dvec = dvec * deg_scale.unsqueeze(-1).unsqueeze(-1)
             s = s + dx
             vec = vec + dvec
             s = s * self.inv_sqrt_2

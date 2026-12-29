@@ -234,11 +234,23 @@ class EnVariationalDiffusion(nn.Module):
         # xh_lig_hat = self.xh_given_zt_and_epsilon(z_t_lig, net_out_lig, gamma_t,
         #                                           ligand['mask'])
         if self.pos_only:
-            for ii in range(len(masks)):
-                net_eps_xh[ii][:, self.pos_dim :] = torch.zeros_like(
-                    net_eps_xh[ii][:, self.pos_dim :],
-                    device=device,
+            # Out-of-place concat (not an in-place slice overwrite): an in-place
+            # overwrite inserts a `CopySlices` node whose backward computes
+            # `0.0 * NaN = NaN`, letting a poisoned decoder backprop NaNs into the
+            # shared backbone / encoders even though the forward loss is finite.
+            net_eps_xh = [
+                torch.cat(
+                    [
+                        net_eps_xh[ii][:, : self.pos_dim],
+                        torch.zeros_like(
+                            net_eps_xh[ii][:, self.pos_dim :],
+                            device=device,
+                        ),
+                    ],
+                    dim=-1,
                 )
+                for ii in range(len(masks))
+            ]
         # Compute the L2 error.
         error_t: List[Tensor] = [
             utils.sum_except_batch(
@@ -731,11 +743,21 @@ class EnVariationalDiffusion(nn.Module):
         zs_xh = self.sample_normal(mu=mu, sigma=sigma, masks=masks, fix_noise=fix_noise)
 
         # Project down to avoid numerical runaway of the center of gravity.
-        for ii in range(len(masks)):
-            zs_xh[ii][:, : self.pos_dim] = utils.remove_mean_batch(
-                zs_xh[ii][:, : self.pos_dim],
-                masks[ii],
+        # Out-of-place per-fragment reassembly (no in-place slice overwrite of the
+        # autograd tensor `zs_xh`).  Uses `masks` (identical to `fragments_masks`).
+        zs_xh = [
+            torch.cat(
+                [
+                    utils.remove_mean_batch(
+                        zs_xh[ii][:, : self.pos_dim],
+                        masks[ii],
+                    ),
+                    zs_xh[ii][:, self.pos_dim :],
+                ],
+                dim=-1,
             )
+            for ii in range(len(masks))
+        ]
         return zs_xh
 
     def sample_normal(
@@ -861,12 +883,20 @@ class EnVariationalDiffusion(nn.Module):
         combined_mask = torch.cat(fragments_masks)
         # Work on a private copy so the caller's tensors are not mutated by the
         # per-fragment re-centering below (batching reuses the dataset tensors).
-        xh_fixed = [_xh_fixed.clone() for _xh_fixed in xh_fixed]
-        for ii, _ in enumerate(xh_fixed):
-            xh_fixed[ii][:, : self.pos_dim] = utils.remove_mean_batch(
-                xh_fixed[ii][:, : self.pos_dim],
-                fragments_masks[ii],
+        # Out-of-place per-fragment reassembly (no in-place slice overwrite).
+        xh_fixed = [
+            torch.cat(
+                [
+                    utils.remove_mean_batch(
+                        _xh_fixed[:, : self.pos_dim],
+                        fragments_masks[ii],
+                    ),
+                    _xh_fixed[:, self.pos_dim :],
+                ],
+                dim=-1,
             )
+            for ii, _xh_fixed in enumerate(xh_fixed)
+        ]
         utils.assert_mean_zero_with_mask(
             torch.cat(
                 [_xh_fixed[:, : self.pos_dim] for _xh_fixed in xh_fixed],
@@ -1043,12 +1073,19 @@ class EnVariationalDiffusion(nn.Module):
             get_mask_for_frag(natm_nodes) for natm_nodes in fragments_nodes
         ]
         combined_mask = torch.cat(fragments_masks)
-        xh_fixed = [_xh_fixed.clone() for _xh_fixed in xh_fixed]
-        for ii, _ in enumerate(xh_fixed):
-            xh_fixed[ii][:, : self.pos_dim] = utils.remove_mean_batch(
-                xh_fixed[ii][:, : self.pos_dim],
-                fragments_masks[ii],
+        xh_fixed = [
+            torch.cat(
+                [
+                    utils.remove_mean_batch(
+                        _xh_fixed[:, : self.pos_dim],
+                        fragments_masks[ii],
+                    ),
+                    _xh_fixed[:, self.pos_dim :],
+                ],
+                dim=-1,
             )
+            for ii, _xh_fixed in enumerate(xh_fixed)
+        ]
         utils.assert_mean_zero_with_mask(
             torch.cat(
                 [_xh_fixed[:, : self.pos_dim] for _xh_fixed in xh_fixed],

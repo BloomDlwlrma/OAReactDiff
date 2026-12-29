@@ -8,6 +8,9 @@ model:
   num_radial: 96
   in_hidden_channels: 8
   cutoff_angstrom: 10.0
+  # Post-RCA Arm B NaN fix (transfer-time scale normalization); Arm C leaves both null.
+  deg_norm_ref: 12.0
+  pos_prjt_max_radius: 3.0
 
 data:
   data_directory: data/bh_pilot_rtp_v1

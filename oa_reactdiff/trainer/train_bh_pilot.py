@@ -60,6 +60,8 @@ def _model_config_dict(cfg: BhPilotConfig) -> Dict[str, Any]:
         pos_grad=m.pos_grad,
         single_layer_output=m.single_layer_output,
         object_aware=m.object_aware,
+        deg_norm_ref=m.deg_norm_ref,
+        pos_prjt_max_radius=m.pos_prjt_max_radius,
     )
 
 
@@ -203,8 +205,51 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--config", required=True, type=str, help="YAML/JSON config path")
     parser.add_argument("--dry-run", action="store_true", help="build model/config only")
     parser.add_argument("--max-epochs", type=int, default=None)
+    parser.add_argument(
+        "--resume-from-checkpoint",
+        type=str,
+        default=None,
+        help="Resume a resumable chunk from a PL 2.4 last.ckpt (epoch/optimizer/global_step "
+        "continue; max_epochs counts total epochs from the original run).",
+    )
+    parser.add_argument(
+        "--max-time",
+        type=str,
+        default=None,
+        help="Optional wall-clock cap in Lightning's DD:HH:MM:SS format (e.g. '00:12:00:00' "
+        "for 12h); stops cleanly and saves last.ckpt at the next checkpoint boundary.",
+    )
     parser.add_argument("--device", type=str, default="auto")
     return parser.parse_args(argv)
+
+
+def _resolve_resume_and_max_time(
+    cfg: BhPilotConfig, args: argparse.Namespace
+) -> tuple[Optional[str], Optional[str]]:
+    """CLI flags override the config fields (single source: TrainingConfig).
+
+    `max_time`: PL 2.4's `Trainer(max_time=...)` requires the ``DD:HH:MM:SS``
+    string form (e.g. ``"00:12:00:00"`` for 12h); ``HH:MM:SS`` raises a
+    Lightning ``MisconfigurationException`` -- we validate early with a clear
+    message instead of letting it surface deep inside Trainer setup.
+    """
+    resume = (
+        args.resume_from_checkpoint
+        if getattr(args, "resume_from_checkpoint", None) is not None
+        else cfg.training.resume_from_checkpoint
+    )
+    max_time = (
+        args.max_time if getattr(args, "max_time", None) is not None else cfg.training.max_time
+    )
+    if max_time is not None:
+        import re
+
+        if not re.fullmatch(r"\d+:\d\d:\d\d:\d\d", str(max_time).strip()):
+            raise ValueError(
+                f"max_time={max_time!r} must use Lightning's DD:HH:MM:SS format "
+                "(e.g. '00:12:00:00' for 12 hours)."
+            )
+    return resume, max_time
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -213,6 +258,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     cfg = load_config(args.config)
     if args.max_epochs is not None:
         cfg.training.max_epochs = args.max_epochs
+    resume_from_checkpoint, max_time = _resolve_resume_and_max_time(cfg, args)
+    cfg.training.resume_from_checkpoint = resume_from_checkpoint
+    cfg.training.max_time = max_time
 
     os.makedirs(cfg.training.output_directory, exist_ok=True)
     with open(Path(cfg.training.output_directory) / "resolved_config.json", "w", encoding="utf-8") as f:
@@ -285,6 +333,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     trainer = Trainer(
         max_epochs=cfg.training.max_epochs,
+        max_time=max_time,
         accelerator=device,
         devices=1,
         strategy="auto",
@@ -298,7 +347,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         logger=csv_logger,
         default_root_dir=cfg.training.lightning_log_directory,
     )
-    trainer.fit(ddpm)
+    trainer.fit(ddpm, ckpt_path=resume_from_checkpoint)
     return 0
 
 
