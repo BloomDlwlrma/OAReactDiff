@@ -11,6 +11,7 @@ from oa_reactdiff.utils import (
     get_n_frag_switch,
     get_mask_for_frag,
     get_graph_edges_index,
+    build_causal_fragment_intra_positions,
     DEFAULT_INTRA_CUTOFF_ANGSTROM,
     GRAPH_MODE_DENSE,
     validate_graph_mode,
@@ -68,14 +69,77 @@ class EnVariationalDiffusion(nn.Module):
         combined_mask: Tensor,
         fragments_nodes: List[Tensor],
         pos: Tensor,
+        intra_pos_by_fragment: Optional[List[Optional[Tensor]]] = None,
     ) -> Tensor:
-        """Build the reaction graph for the configured ``graph_mode``."""
+        """Build the reaction graph for the configured ``graph_mode``.
+
+        ``intra_pos_by_fragment`` (sparse mode only) overrides the per-fragment
+        positions used to decide intra-fragment edges; inference passes the causal
+        fixed-anchor positions so unknown target fragments never leak their hidden
+        coordinates into the graph.  Dense mode ignores positions entirely.
+        """
         return get_graph_edges_index(
             graph_mode=self.graph_mode,
             combined_mask=combined_mask,
             fragments_nodes=fragments_nodes,
             pos=pos,
             intra_cutoff=self.intra_cutoff_angstrom,
+            intra_pos_by_fragment=intra_pos_by_fragment,
+        )
+
+    def get_inference_edge_index(
+        self,
+        conditioned_xh: List[Tensor],
+        fragments_nodes: List[Tensor],
+        frag_fixed: Optional[List[int]] = None,
+    ) -> Tensor:
+        """Causal inference-time graph: never read coordinates of unknown fragments.
+
+        * Dense mode: position-independent all-pairs graph (unchanged semantics).
+        * Sparse mode: fixed fragments contribute their own positions; an unknown
+          target fragment's intra-fragment edges come from the 1:1 atom-mapped
+          positions of the fixed fragments (``frag_fixed``), never from the target's
+          hidden/ground-truth coordinates.  With ``frag_fixed=None`` (unconditional
+          ``sample()``) there is no observable anchor, so each fragment gets an
+          information-free zero anchor (intra edges = none; only 1:1 inter edges).
+
+        Args:
+            conditioned_xh: per-fragment feature tensors ``[pos(3), one_hot, charge]``;
+                only the position columns of *fixed* fragments are ever read.
+            fragments_nodes: per-fragment ``(B,)`` atom-count tensors.
+            frag_fixed: indices of fragments whose positions are observed inputs.
+        """
+        masks = [get_mask_for_frag(n) for n in fragments_nodes]
+        combined_mask = torch.cat(masks)
+        if self.graph_mode == GRAPH_MODE_DENSE:
+            # Dense mode does not use positions at all (fully-connected all-pairs);
+            # pass a dummy position tensor only to satisfy the dispatch signature.
+            dummy_pos = torch.zeros(
+                combined_mask.size(0), self.pos_dim,
+                device=combined_mask.device, dtype=torch.float32,
+            )
+            return self.get_edge_index(combined_mask, fragments_nodes, dummy_pos)
+
+        if frag_fixed is None or conditioned_xh is None:
+            # No observed coordinates -> deterministic, information-free anchors
+            # far apart from each other (all atoms separated > cutoff => no
+            # intra-fragment edges), so the graph never depends on hidden coords.
+            ref_device = fragments_nodes[0].device
+            spacing = float(self.intra_cutoff_angstrom) + 1.0
+            intra_pos = []
+            for n in fragments_nodes:
+                m = int(n.sum().item())
+                p = torch.zeros(m, self.pos_dim, device=ref_device, dtype=torch.float32)
+                idx = torch.arange(m, device=ref_device, dtype=torch.float32)
+                p[:, 0] = idx * spacing
+                intra_pos.append(p)
+        else:
+            intra_pos = build_causal_fragment_intra_positions(
+                conditioned_xh, fragments_nodes, list(frag_fixed), self.pos_dim
+            )
+        pos = torch.cat(intra_pos, dim=0)
+        return self.get_edge_index(
+            combined_mask, fragments_nodes, pos, intra_pos_by_fragment=intra_pos
         )
 
     # ------ FORWARD PASS ------
@@ -513,8 +577,15 @@ class EnVariationalDiffusion(nn.Module):
             get_mask_for_frag(natm_nodes) for natm_nodes in fragments_nodes
         ]
         combined_mask = torch.cat(fragments_masks)
-        pos_h0 = torch.cat([_h0[:, : self.pos_dim] for _h0 in h0], dim=0)
-        edge_index = self.get_edge_index(combined_mask, fragments_nodes, pos_h0)
+        # Causal inference graph: dense mode needs no positions; sparse mode uses
+        # fixed-anchor positions only (never the hidden target coordinates).  In
+        # unconditional sampling (h0=None) there is no observed fragment, so the
+        # sparse graph is built from information-free anchors (no intra edges).
+        edge_index = self.get_inference_edge_index(
+            conditioned_xh=None,
+            fragments_nodes=fragments_nodes,
+            frag_fixed=None,
+        )
         n_frag_switch = get_n_frag_switch(fragments_nodes)
 
         zt_xh = self.sample_combined_position_feature_noise(masks=fragments_masks)
@@ -729,8 +800,11 @@ class EnVariationalDiffusion(nn.Module):
             self.normalizer.unnormalize(x0_xh[ii][:, self.pos_dim : -1], 1)
             for ii in range(len(masks))
         ]
+        # Unnormalized charge column kept as float: under charge_mode="rescale_max_z"
+        # it is a continuous Z/53 value, not an integer (the pos_only path overrides
+        # this with the raw fixed tail anyway).
         charge_0 = [
-            torch.round(self.normalizer.unnormalize(x0_xh[ii][:, -1:], 2)).long()
+            self.normalizer.unnormalize(x0_xh[ii][:, -1:], 2)
             for ii in range(len(masks))
         ]
 
@@ -811,8 +885,15 @@ class EnVariationalDiffusion(nn.Module):
         # `out_samples` position scale (unnormalized `pos`).
         raw_tail = [xf[:, self.pos_dim :].clone() for xf in xh_fixed]
 
-        pos_h0 = torch.cat([_xf[:, : self.pos_dim] for _xf in xh_fixed], dim=0)
-        edge_index = self.get_edge_index(combined_mask, fragments_nodes, pos_h0)
+        # Causal inference graph: only *fixed* fragments contribute intra-fragment
+        # edges from their own (observed) positions; the unknown target fragment's
+        # intra edges are anchored to the 1:1 atom-mapped fixed-fragment positions,
+        # so the hidden/ground-truth target coordinates never enter the graph.
+        edge_index = self.get_inference_edge_index(
+            conditioned_xh=xh_fixed,
+            fragments_nodes=fragments_nodes,
+            frag_fixed=frag_fixed,
+        )
         n_frag_switch = get_n_frag_switch(fragments_nodes)
 
         zt_xh = self.sample_combined_position_feature_noise(masks=fragments_masks)
@@ -978,8 +1059,15 @@ class EnVariationalDiffusion(nn.Module):
         xh_fixed_normalized = self.normalizer.normalize_xh(xh_fixed)
         h0 = [xf[:, self.pos_dim :].clone() for xf in xh_fixed_normalized]
         raw_tail = [xf[:, self.pos_dim :].clone() for xf in xh_fixed]
-        pos_h0 = torch.cat([_xf[:, : self.pos_dim] for _xf in xh_fixed], dim=0)
-        edge_index = self.get_edge_index(combined_mask, fragments_nodes, pos_h0)
+        # Causal inference graph: only *fixed* fragments contribute intra-fragment
+        # edges from their own (observed) positions; the unknown target fragment's
+        # intra edges are anchored to the 1:1 atom-mapped fixed-fragment positions,
+        # so the hidden/ground-truth target coordinates never enter the graph.
+        edge_index = self.get_inference_edge_index(
+            conditioned_xh=xh_fixed,
+            fragments_nodes=fragments_nodes,
+            frag_fixed=frag_fixed,
+        )
         n_frag_switch = get_n_frag_switch(fragments_nodes)
 
         zt_xh = self.sample_combined_position_feature_noise(masks=fragments_masks)

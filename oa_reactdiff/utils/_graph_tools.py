@@ -55,6 +55,7 @@ def get_edges_index_sparse(
     pos: Tensor,
     intra_cutoff: float = DEFAULT_INTRA_CUTOFF_ANGSTROM,
     remove_self_edge: bool = True,
+    intra_pos_by_fragment: Optional[List[Tensor]] = None,
 ) -> Tensor:
     r"""Build the ``intra_radius_plus_one_to_one_inter`` edge set.
 
@@ -76,9 +77,16 @@ def get_edges_index_sparse(
         fragments_nodes: per-fragment ``(B,)`` atom-count tensors.  The fragments must
             be atom-conserved (identical counts for each sample in the batch); a
             ``ValueError`` is raised otherwise.
-        pos: ``(M, 3)`` coordinates in fragment-major node order.
+        pos: ``(M, 3)`` coordinates in fragment-major node order (full concatenated
+            node positions; also used for inter-fragment edges).
         intra_cutoff: intra-fragment distance cutoff in Angstrom.
         remove_self_edge: if True, never emit ``(i, i)`` self-loops.
+        intra_pos_by_fragment: optional per-fragment ``(N_frag_total, 3)`` position
+            tensors used ONLY to decide intra-fragment edges for that fragment.  This
+            lets inference build the unknown fragment's intra graph from observable
+            (fixed-anchor) coordinates without ever reading the target fragment's
+            hidden positions.  When ``None``, the corresponding slice of ``pos`` is
+            used (training and dense semantics).
 
     Returns:
         Tensor: ``[2, n_edges]`` long tensor, sorted by ``(src, dst)``.
@@ -113,10 +121,14 @@ def get_edges_index_sparse(
         if n == 0:
             continue
         start = int(offsets[m].item())
-        # Intra-fragment: radius cutoff, directed, no self-loops.
+        # Intra-fragment: radius cutoff, directed, no self-loops.  Per-fragment
+        # intra positions may be overridden (causal inference anchor).
         for f in range(n_fragments):
             base = frag_start[f] + start
-            frag_pos = pos[base : base + n]
+            if intra_pos_by_fragment is not None and intra_pos_by_fragment[f] is not None:
+                frag_pos = intra_pos_by_fragment[f][start : start + n]
+            else:
+                frag_pos = pos[base : base + n]
             dist = torch.cdist(frag_pos, frag_pos)
             adj = dist <= float(intra_cutoff)
             if remove_self_edge:
@@ -150,13 +162,16 @@ def get_graph_edges_index(
     fragments_nodes: List[Tensor],
     pos: Tensor,
     intra_cutoff: float = DEFAULT_INTRA_CUTOFF_ANGSTROM,
+    intra_pos_by_fragment: Optional[List[Tensor]] = None,
 ) -> Tensor:
     r"""Dispatch edge construction by ``graph_mode``.
 
-    ``"dense"`` is the backward-compatible upstream all-pairs graph; ``"intra_radius_
-    plus_one_to_one_inter"`` is the sparse 3-fragment graph built from per-sample
-    atom counts (never derived from ``combined_mask`` so cross-sample leaks are
-    impossible by construction).
+    ``"dense"`` is the backward-compatible upstream all-pairs graph (does not use
+    positions at all); ``"intra_radius_plus_one_to_one_inter"`` is the sparse
+    3-fragment graph built from per-sample atom counts (never derived from
+    ``combined_mask`` so cross-sample leaks are impossible by construction).
+    ``intra_pos_by_fragment`` is only honored in sparse mode (see
+    :func:`get_edges_index_sparse`).
     """
     validate_graph_mode(graph_mode)
     if graph_mode == GRAPH_MODE_DENSE:
@@ -165,7 +180,49 @@ def get_graph_edges_index(
         fragments_nodes=fragments_nodes,
         pos=pos,
         intra_cutoff=intra_cutoff,
+        intra_pos_by_fragment=intra_pos_by_fragment,
     )
+
+
+def build_causal_fragment_intra_positions(
+    xh_fragments: List[Tensor],
+    fragments_nodes: List[Tensor],
+    frag_fixed: Optional[List[int]],
+    pos_dim: int,
+) -> Optional[List[Tensor]]:
+    r"""Per-fragment intra-edge position anchors for *inference* (causal, leak-free).
+
+    For each fragment ``f``:
+
+    * If ``f`` is in ``frag_fixed`` (its coordinates are observed inputs, e.g.
+      reactant/product in inpainting), its intra edges come from its own positions.
+    * Otherwise (an unknown target fragment, e.g. the TS in inpainting), its intra
+      edges are built from the 1:1 atom-mapped positions of the fixed fragments:
+      the element-wise mean of the fixed fragments' position tensors (differentiable
+      per-atom anchor, never reading the target's hidden coordinates).  Because the
+      fragments share a 1:1 atom order (enforced by the sparse graph mode), this is
+      a well-defined, deterministic anchor.
+
+    Returns ``None`` when no fragment is fixed (nothing observable to anchor on).
+    """
+    if frag_fixed is None:
+        frag_fixed = []
+    fixed_set = set(int(f) for f in frag_fixed)
+    if not fixed_set or not xh_fragments:
+        return None
+    out: List[Optional[Tensor]] = []
+    for f, xh in enumerate(xh_fragments):
+        if f in fixed_set:
+            out.append(xh[:, :pos_dim])
+        else:
+            fixed_positions = [
+                xh_fragments[g][:, :pos_dim] for g in sorted(fixed_set) if g < len(xh_fragments)
+            ]
+            if not fixed_positions:
+                out.append(None)
+            else:
+                out.append(torch.stack(fixed_positions, dim=0).mean(dim=0))
+    return out
 
 
 def get_subgraph_mask(edge_index: Tensor, n_frag_switch: Tensor) -> Tensor:
