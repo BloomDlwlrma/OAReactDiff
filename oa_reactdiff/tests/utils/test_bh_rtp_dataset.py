@@ -201,3 +201,178 @@ def test_loader_accepts_legacy_proposal_npz_names(tmp_path):
     assert len(ds) == 2
     # parquet total_charge wins when present; legacy npz total_charge is fallback
     assert int(ds[0]["condition"][0, 0]) == int(ds.records[0].total_charge)
+
+
+# ---------------------------------------------------------------- clean-only policy
+def _clean_fixture(tmp_path, **kwargs):
+    """3 train rows: 1 clean, 1 restrained_weak (excluded), 1 failed (excluded)."""
+    return write_tiny_bh_rtp_v1(
+        tmp_path,
+        layout="splits_dir",
+        reactions_per_split=3,
+        endpoint_sources={
+            "train": [
+                ("pushoff", "restrained_fallback"),  # clean
+                ("restrained_weak", "pushoff"),      # weak -> excluded
+                ("pushoff", "failed"),               # failed -> excluded
+            ],
+            "val": [("pushoff", "pushoff")],
+            "test": [("restrained_fallback", "restrained_fallback")],
+        },
+        **kwargs,
+    )
+
+
+def test_clean_only_default_excludes_weak_and_failed(tmp_path):
+    _clean_fixture(tmp_path)
+    # Default clean-only: only the 1 clean train row (of 3), is_clean True.
+    ds = ProcessedBHReaction(data_dir=tmp_path, split="train")
+    assert len(ds) == 1
+    assert ds.n_clean == 1 and ds.n_complete == 3
+    rec = ds.records[0]
+    assert rec.is_clean is True
+    assert rec.extra["endpoint_source_r"] == "pushoff"
+    assert rec.extra["endpoint_source_p"] == "restrained_fallback"
+    assert bool(ds[0]["is_clean"]) is True
+    assert ds[0]["condition"].shape == (1, 1)
+    # val/test rows are clean by predicate (all 3 rows each in the fixture).
+    assert len(ProcessedBHReaction(data_dir=tmp_path, split="val")) == 3
+    assert len(ProcessedBHReaction(data_dir=tmp_path, split="test")) == 3
+
+
+def test_include_non_clean_returns_all_complete_rows(tmp_path):
+    _clean_fixture(tmp_path)
+    ds_raw = ProcessedBHReaction(data_dir=tmp_path, split="train", include_non_clean=True)
+    assert len(ds_raw) == 3
+    assert ds_raw.n_clean == 1 and ds_raw.n_complete == 3
+    assert [bool(ds_raw[i]["is_clean"]) for i in range(len(ds_raw))] == [True, False, False]
+    assert [r.is_clean for r in ds_raw.records] == [True, False, False]
+    srcs = [(r.extra["endpoint_source_r"], r.extra["endpoint_source_p"]) for r in ds_raw.records]
+    assert srcs == [
+        ("pushoff", "restrained_fallback"),
+        ("restrained_weak", "pushoff"),
+        ("pushoff", "failed"),
+    ]
+
+
+def test_clean_mask_uses_coord_split_idx_not_parquet_position(tmp_path):
+    """coord_split_idx maps a parquet row to its npz position; a weak row before a
+    clean row must not shift the clean row's coordinates."""
+    import numpy as np
+
+    _clean_fixture(tmp_path)
+    # Save the npz ts_pos rows (per-reaction 4-atom blocks) to compare.
+    raw = np.load(tmp_path / "splits" / "train_coords.npz")
+    ts_blocks = raw["ts_pos"].reshape(3, 4, 3)
+
+    ds_clean = ProcessedBHReaction(data_dir=tmp_path, split="train")
+    assert len(ds_clean) == 1
+    rec = ds_clean.records[0]
+    assert rec.extra["coord_split_idx"] == 0  # first train parquet row (clean)
+    # zero-COM re-centering: compare centered ts block 0 from the npz
+    block0 = ts_blocks[0] - ts_blocks[0].mean(0, keepdims=True)
+    assert np.allclose(ds_clean[0]["pos_1"].numpy(), block0, atol=1e-5)
+
+    # Now make the FIRST row non-clean and the SECOND row clean -> the clean row
+    # must be mapped to npz position 1 (coord_split_idx=1), not parquet position 0.
+    write_tiny_bh_rtp_v1(
+        tmp_path,
+        layout="splits_dir",
+        reactions_per_split=3,
+        endpoint_sources={
+            "train": [
+                ("restrained_weak", "pushoff"),      # idx 0 weak
+                ("pushoff", "restrained_fallback"),  # idx 1 clean
+                ("pushoff", "failed"),               # idx 2 failed
+            ],
+            "val": [("pushoff", "pushoff")],
+            "test": [("restrained_fallback", "restrained_fallback")],
+        },
+    )
+    raw2 = np.load(tmp_path / "splits" / "train_coords.npz")
+    ts_blocks2 = raw2["ts_pos"].reshape(3, 4, 3)
+    ds2 = ProcessedBHReaction(data_dir=tmp_path, split="train")
+    assert len(ds2) == 1
+    assert ds2.records[0].extra["coord_split_idx"] == 1
+    block1 = ts_blocks2[1] - ts_blocks2[1].mean(0, keepdims=True)
+    assert np.allclose(ds2[0]["pos_1"].numpy(), block1, atol=1e-5)
+    assert not np.allclose(ds2[0]["pos_1"].numpy(), ts_blocks2[0] - ts_blocks2[0].mean(0, keepdims=True), atol=1e-3)
+
+
+def test_incomplete_row_with_negative_coord_split_idx_never_indexed(tmp_path):
+    """A parquet row with coord_split_idx=-1 (incomplete, failed) is excluded from
+    both the clean view and the include_non_clean view and never shifts indexing."""
+    write_tiny_bh_rtp_v1(
+        tmp_path,
+        layout="splits_dir",
+        reactions_per_split=2,
+        include_incomplete_train_row=True,
+        endpoint_sources={"train": [("pushoff", "restrained_fallback")] * 2},
+    )
+    import json as _json
+    manifest = _json.loads((tmp_path / "manifest.json").read_text())
+    assert manifest["counts"]["total_rows"] == 2 + 2 + 2 + 1  # +1 incomplete train
+    assert manifest["counts"]["complete_rows"] == 6
+    assert manifest["counts"]["incomplete_rows"] == 1
+    assert manifest["splits"]["reaction_counts"]["train"] == 2  # complete rows only
+
+    ds_clean = ProcessedBHReaction(data_dir=tmp_path, split="train")
+    assert len(ds_clean) == 2
+    assert ds_clean.n_complete == 2
+    assert all(r.is_clean for r in ds_clean.records)
+    ds_raw = ProcessedBHReaction(data_dir=tmp_path, split="train", include_non_clean=True)
+    assert len(ds_raw) == 2  # incomplete row excluded even in the raw view
+    assert all(r.reaction_id != "bh_g99999_BHE-TS_999" for r in ds_raw.records)
+
+
+def test_explicit_is_clean_column_is_used_when_present(tmp_path):
+    """When the manifest/parquet carries an is_clean column it is authoritative."""
+    write_tiny_bh_rtp_v1(
+        tmp_path,
+        layout="splits_dir",
+        reactions_per_split=3,
+        endpoint_sources={
+            # all rows look clean by endpoint sources ...
+            "train": [("pushoff", "restrained_fallback")] * 3,
+            "val": [("pushoff", "pushoff")],
+            "test": [("restrained_fallback", "restrained_fallback")],
+        },
+        add_is_clean_column=True,
+    )
+    # ... then override the is_clean column to flag rows 1 and 2 as non-clean.
+    import json as _json
+    table_path = tmp_path / "reactions.jsonl"
+    lines = [json.loads(l) for l in table_path.read_text().splitlines() if l.strip()]
+    train_seen = 0
+    for l in lines:
+        if l["split"] == "train":
+            l["is_clean"] = train_seen == 0
+            train_seen += 1
+    table_path.write_text("\n".join(json.dumps(l) for l in lines) + "\n")
+    # recompute checksum in manifest so sha256 validation still passes
+    import hashlib
+    manifest = _json.loads((tmp_path / "manifest.json").read_text())
+    manifest["files"]["reactions.jsonl"]["sha256"] = hashlib.sha256(table_path.read_bytes()).hexdigest()
+    manifest["files"]["reactions.jsonl"]["bytes"] = table_path.stat().st_size
+    (tmp_path / "manifest.json").write_text(_json.dumps(manifest))
+
+    ds = ProcessedBHReaction(data_dir=tmp_path, split="train")
+    assert len(ds) == 1
+    assert ds.records[0].is_clean is True
+    ds_raw = ProcessedBHReaction(data_dir=tmp_path, split="train", include_non_clean=True)
+    assert [bool(ds_raw[i]["is_clean"]) for i in range(3)] == [True, False, False]
+
+
+def test_manifest_clean_counts_validated_when_present(tmp_path):
+    _clean_fixture(tmp_path)
+    import json as _json
+    manifest = _json.loads((tmp_path / "manifest.json").read_text())
+    # matching declared clean count (train 1) is accepted
+    manifest["splits"]["clean_reaction_counts"] = {"train": 1, "val": 1, "test": 1}
+    (tmp_path / "manifest.json").write_text(_json.dumps(manifest))
+    assert len(ProcessedBHReaction(data_dir=tmp_path, split="train")) == 1
+    # wrong declared clean count is rejected
+    manifest["splits"]["clean_reaction_counts"]["train"] = 2
+    (tmp_path / "manifest.json").write_text(_json.dumps(manifest))
+    with pytest.raises(BHRtpSchemaError):
+        ProcessedBHReaction(data_dir=tmp_path, split="train")

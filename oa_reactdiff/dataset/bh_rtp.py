@@ -95,6 +95,18 @@ _NPZ_COORD_ALIASES: Dict[str, Tuple[str, ...]] = {
     "p_pos": ("p_pos", "pos_p"),
 }
 
+# --- Clean-only consumption policy (owner decision 2026-12-29) ---------------
+# A reaction row is "clean" iff it is a complete double-ended pair AND neither
+# endpoint required the weakly-restrained relaxation fallback:
+#   is_double_ended_complete == True
+#   AND endpoint_source_r in {pushoff, restrained_fallback}
+#   AND endpoint_source_p in {pushoff, restrained_fallback}
+# Weakly-restrained (k=0.01 Ha/bohr^2) or failed endpoints are excluded.
+# If the manifest/parquet carries an explicit boolean ``is_clean`` column it is
+# used directly; otherwise the predicate is derived from the columns above.
+CLEAN_ENDPOINT_SOURCES: Tuple[str, ...] = ("pushoff", "restrained_fallback")
+NON_CLEAN_ENDPOINT_SOURCES: Tuple[str, ...] = ("restrained_weak", "failed")
+
 
 class BHRtpSchemaError(ValueError):
     """Raised when a bh_rtp.v1 manifest/split file violates the schema or sha256."""
@@ -102,6 +114,40 @@ class BHRtpSchemaError(ValueError):
 
 class BHRtpSplitMissingError(FileNotFoundError):
     """Raised when a split has no on-disk file (e.g. an empty/not-yet-built split)."""
+
+
+def _is_missing(value: Any) -> bool:
+    return value is None or (isinstance(value, float) and np.isnan(value))
+
+
+def is_clean_row(row: Dict[str, Any]) -> bool:
+    """Single-source clean predicate for a ``bh_rtp.v1`` reaction row.
+
+    Uses an explicit ``is_clean`` column when present (added by the builder
+    later); otherwise derives the predicate from ``is_double_ended_complete`` and
+    ``endpoint_source_r`` / ``endpoint_source_p``.
+    """
+    if "is_clean" in row and not _is_missing(row.get("is_clean")):
+        return _parse_bool(row.get("is_clean"), default=False)
+    if not _parse_bool(row.get("is_double_ended_complete"), default=False):
+        return False
+    for key in ("endpoint_source_r", "endpoint_source_p"):
+        source = row.get(key)
+        if _is_missing(source):
+            return False
+        if str(source) not in CLEAN_ENDPOINT_SOURCES:
+            return False
+    return True
+
+
+def _row_coord_split_idx(row: Dict[str, Any]) -> Optional[int]:
+    """Per-split npz index of a row (``coord_split_idx``); None if not addressable."""
+    if "coord_split_idx" in row and not _is_missing(row.get("coord_split_idx")):
+        try:
+            return int(row["coord_split_idx"])
+        except (TypeError, ValueError):
+            return None
+    return None
 
 
 def resolve_split_npz_paths(
@@ -335,6 +381,7 @@ class BhReactionRecord:
     single_fragment: int = 0
     endpoint_tier: str = "xtb_relaxed_from_xtb_ts"
     is_double_ended_complete: bool = True
+    is_clean: bool = True
     dative_edges: List[Any] = field(default_factory=list)
     reactive_mask: List[bool] = field(default_factory=list)
     component_mask: List[int] = field(default_factory=list)
@@ -361,6 +408,15 @@ class ProcessedBHReaction:
     * ``endpoint_tier`` ``int`` (index into ``BH_ENDPOINT_TIERS``)
     * ``endpoint_tier_name`` ``str`` (verbatim manifest value)
     * ``is_double_ended_complete`` ``bool``
+    * ``is_clean`` ``bool`` (clean-only policy: complete AND both endpoints in
+      ``pushoff``/``restrained_fallback``)
+
+    Clean-only consumption is the default (``include_non_clean=False``): weakly
+    restrained (``restrained_weak``) and ``failed`` rows are excluded from both
+    training and evaluation.  Pass ``include_non_clean=True`` for the raw
+    all-complete-rows diagnostic view.  Rows are indexed through the parquet
+    ``coord_split_idx`` (the split npz stays full, all complete rows); the single
+    incomplete row with ``coord_split_idx == -1`` is never indexed.
     """
 
     def __init__(
@@ -379,6 +435,7 @@ class ProcessedBHReaction:
         selected_indices: Optional[Sequence[int]] = None,
         return_metadata: bool = True,
         allow_missing_split: bool = False,
+        include_non_clean: bool = False,
         **kwargs,
     ) -> None:
         import torch  # local import keeps numpy-only helpers importable
@@ -393,6 +450,10 @@ class ProcessedBHReaction:
         self.center = center
         self.device = torch.device(device)
         self.return_metadata = return_metadata
+        # Clean-only consumption policy default: exclude weakly-restrained and
+        # failed rows (see is_clean_row).  Set include_non_clean=True for the raw
+        # all-complete-rows diagnostic view.
+        self.include_non_clean = bool(include_non_clean)
         self.n_fragments = 3
         self.missing_split = False
         self.endpoint_tier_map = dict(endpoint_tier_map) if endpoint_tier_map is not None else dict(_BH_DEFAULT_ENDPOINT_TIER_MAP)
@@ -417,20 +478,24 @@ class ProcessedBHReaction:
                     break
         self.table = _read_manifest_table(self.data_dir)
 
-        self._rows = [row for row in self.table if str(row.get("split", "")) == self.split]
+        # All parquet rows belonging to this split (includes any incomplete row).
+        self._split_rows = [row for row in self.table if str(row.get("split", "")) == self.split]
         self._validate_manifest_counts_against_rows()
         try:
             self.npz_path = resolve_split_npz_paths(self.data_dir, split, split_layout)
         except BHRtpSplitMissingError:
             n_declared = self._declared_split_count(self.split)
-            expected_rows = n_declared if n_declared is not None else len(self._rows)
-            if len(self._rows) == 0 and expected_rows == 0 and allow_missing_split:
+            expected_rows = n_declared if n_declared is not None else len(self._split_rows)
+            if len(self._split_rows) == 0 and expected_rows == 0 and allow_missing_split:
                 # Empty / not-yet-built split: return an empty dataset.
                 self.missing_split = True
                 self.npz_path = None
                 self.arrays = {}
                 self.n_samples = 0
+                self.n_clean = 0
+                self.n_complete = 0
                 self._selection = []
+                self._selected_pairs = []
                 self.data = {
                     **{
                         f"{name}_{frag}": []
@@ -448,6 +513,7 @@ class ProcessedBHReaction:
                         "endpoint_tier",
                         "endpoint_tier_name",
                         "is_double_ended_complete",
+                        "is_clean",
                     ):
                         self.data[k] = []
                 self.records = []
@@ -458,15 +524,40 @@ class ProcessedBHReaction:
             _check_sha256(self.npz_path, self.manifest, self.data_dir)
         self.arrays = self._load_split_npz(self.npz_path, strict_schema)
         self.n_samples = int(self.arrays["num_atoms"].shape[0])
-        if len(self._rows) != self.n_samples:
+
+        # ---- clean-only selection + coord_split_idx mapping --------------
+        # The split npz holds all complete rows (coord_split_idx >= 0 in
+        # [0, n_samples)); incomplete rows (coord_split_idx == -1) exist in the
+        # parquet only and are never indexed.  The clean subset is masked by
+        # coord_split_idx (NOT by raw parquet position).
+        addressable = [
+            (idx, row)
+            for idx, row in ((_row_coord_split_idx(r), r) for r in self._split_rows)
+            if idx is not None and idx >= 0
+        ]
+        self.n_complete = len(addressable)
+        if len(addressable) != self.n_samples:
             raise BHRtpSchemaError(
-                f"reactions table has {len(self._rows)} rows for split {self.split!r} "
-                f"but {self.npz_path} has {self.n_samples} reactions (order must match)"
+                f"reactions table has {len(addressable)} addressable rows (coord_split_idx>=0) "
+                f"for split {self.split!r} but {self.npz_path} has {self.n_samples} reactions"
             )
+        idx_set = {idx for idx, _ in addressable}
+        if idx_set != set(range(self.n_samples)):
+            raise BHRtpSchemaError(
+                f"coord_split_idx values for split {self.split!r} are not a permutation "
+                f"of 0..{self.n_samples - 1}"
+            )
+        clean_pairs = [(idx, row) for idx, row in addressable if is_clean_row(row)]
+        self.n_clean = len(clean_pairs)
+        self._validate_clean_counts()
+        selected_pairs = addressable if self.include_non_clean else clean_pairs
+        # Keep the builder's per-split order (coord_split_idx ascending) — no reshuffle.
+        selected_pairs = sorted(selected_pairs, key=lambda pair: pair[0])
+        self._selected_pairs = selected_pairs
         if selected_indices is not None:
             self._selection = [int(i) for i in selected_indices]
         else:
-            self._selection = list(range(self.n_samples))
+            self._selection = list(range(len(self._selected_pairs)))
         self._build_tensors()
 
     # ------------------------------------------------------------------ manifest helpers
@@ -510,15 +601,30 @@ class ProcessedBHReaction:
                 )
 
     def _validate_manifest_counts_against_rows(self) -> None:
+        """Validate manifest split counts against the reactions table.
+
+        Builder semantics: ``splits.reaction_counts`` counts COMPLETE rows only
+        (rows addressable in the split npz, i.e. ``coord_split_idx >= 0`` /
+        ``is_double_ended_complete``); incomplete rows (``coord_split_idx == -1``)
+        exist in the parquet but not in the npz, so parquet rows may exceed the
+        manifest count by the incomplete rows.  ``counts.total_rows`` counts all
+        parquet rows.
+        """
         splits = self.manifest.get("splits") or {}
         rc = splits.get("reaction_counts") if isinstance(splits, dict) else None
         if isinstance(rc, dict):
             for split, value in rc.items():
-                n_rows = sum(1 for row in self.table if str(row.get("split", "")) == split)
-                if int(value) != n_rows:
+                all_rows = [r for r in self.table if str(r.get("split", "")) == split]
+                complete_rows = [
+                    r
+                    for r in all_rows
+                    if _row_coord_split_idx(r) is not None and _row_coord_split_idx(r) >= 0
+                ]
+                n_complete = len(complete_rows)
+                if int(value) != n_complete:
                     raise BHRtpSchemaError(
-                        f"manifest splits.reaction_counts[{split}]={value} != rows "
-                        f"in reactions table ({n_rows})"
+                        f"manifest splits.reaction_counts[{split}]={value} != complete "
+                        f"rows in reactions table ({n_complete})"
                     )
         counts = self.manifest.get("counts") or {}
         if isinstance(counts, dict) and isinstance(counts.get("total_rows"), int):
@@ -527,6 +633,32 @@ class ProcessedBHReaction:
                     f"manifest counts.total_rows={counts['total_rows']} != "
                     f"reactions table rows={len(self.table)}"
                 )
+
+    def _validate_clean_counts(self) -> None:
+        """Validate the clean-subset count against the manifest when declared.
+
+        The builder may declare per-split clean counts as
+        ``splits.clean_reaction_counts`` or ``counts.clean_rows_by_split``; when
+        present they must match the predicate count.  When absent (current
+        builder) the predicate count is computed locally.
+        """
+        declared = None
+        splits = self.manifest.get("splits") or {}
+        if isinstance(splits, dict):
+            crc = splits.get("clean_reaction_counts")
+            if isinstance(crc, dict) and self.split in crc:
+                declared = int(crc[self.split])
+        if declared is None:
+            counts = self.manifest.get("counts") or {}
+            if isinstance(counts, dict):
+                per_split = counts.get("clean_rows_by_split")
+                if isinstance(per_split, dict) and self.split in per_split:
+                    declared = int(per_split[self.split])
+        if declared is not None and declared != self.n_clean:
+            raise BHRtpSchemaError(
+                f"manifest clean count for split {self.split!r}={declared} != "
+                f"clean rows by predicate ({self.n_clean})"
+            )
 
     # ------------------------------------------------------------------ npz validation
     @staticmethod
@@ -601,8 +733,9 @@ class ProcessedBHReaction:
         self.data["condition"] = []
         self.records: List[BhReactionRecord] = []
 
-        for local_idx, sample_idx in enumerate(self._selection):
-            row = self._rows[sample_idx]
+        for local_idx in self._selection:
+            npz_idx, row = self._selected_pairs[local_idx]
+            sample_idx = npz_idx  # npz index via coord_split_idx (not parquet position)
             start, end = int(ptr[sample_idx]), int(ptr[sample_idx + 1])
             n = end - start
             if n <= 0:
@@ -625,6 +758,7 @@ class ProcessedBHReaction:
             endpoint_tier_id = self._row_endpoint_tier_id(endpoint_tier)
             dative_edges = self._row_dative_edges(row)
             is_double_ended = self._row_is_double_ended(row, endpoint_tier)
+            row_is_clean = is_clean_row(row)
 
             for frag in range(3):
                 pos_np = pos_by_fragment[frag][start:end].astype(np.float32, copy=True)
@@ -662,6 +796,9 @@ class ProcessedBHReaction:
                 self.data.setdefault("is_double_ended_complete", []).append(
                     torch.tensor(bool(is_double_ended), dtype=torch.bool, device=self.device)
                 )
+                self.data.setdefault("is_clean", []).append(
+                    torch.tensor(bool(row_is_clean), dtype=torch.bool, device=self.device)
+                )
 
             active_bond_pairs = _parse_edge_list(row.get("active_bond_pairs_json"))
             self.records.append(
@@ -682,6 +819,7 @@ class ProcessedBHReaction:
                     ),
                     endpoint_tier=endpoint_tier,
                     is_double_ended_complete=bool(is_double_ended),
+                    is_clean=bool(row_is_clean),
                     dative_edges=dative_edges,
                     reactive_mask=reactive_mask,
                     component_mask=component_mask,
@@ -693,6 +831,10 @@ class ProcessedBHReaction:
                         "ts_class": ts_class,
                         "active_bond_pairs": active_bond_pairs,
                         "component_mask_counts": _json_cell(row.get("component_mask_counts_json")),
+                        "coord_split_idx": npz_idx,
+                        "endpoint_source_r": row.get("endpoint_source_r"),
+                        "endpoint_source_p": row.get("endpoint_source_p"),
+                        "is_clean": bool(row_is_clean),
                     },
                 )
             )
@@ -803,6 +945,10 @@ class ProcessedBHReaction:
             metadata["is_double_ended_complete"] = torch.stack(
                 [x["is_double_ended_complete"].to(device) for x in batch], dim=0
             ).bool()
+            if "is_clean" in batch[0]:
+                metadata["is_clean"] = torch.stack(
+                    [x["is_clean"].to(device) for x in batch], dim=0
+                ).bool()
             metadata["dative_edges_json"] = [x["dative_edges_json"] for x in batch]
             # Per-atom metadata concatenated across the batch, matching the
             # `representations` concatenation order (fragment-major).  Each sample's
