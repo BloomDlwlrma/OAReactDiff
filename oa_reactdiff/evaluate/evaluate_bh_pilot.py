@@ -201,16 +201,18 @@ def generate_ts_inpaintions(
         sample = dataset[local_i]
         batch = [sample]
         representations, conditions = ProcessedBHReaction.collate_fn(batch)
+        # Move collated inputs to the model device (dataset tensors live on CPU).
         xh_fixed = [
-            torch.cat([repre[ft] for ft in FEATURE_MAPPING], dim=1) for repre in representations
+            torch.cat([repre[ft] for ft in FEATURE_MAPPING], dim=1).to(device)
+            for repre in representations
         ]
-        fragments_nodes = [repre["size"] for repre in representations]
+        fragments_nodes = [repre["size"].to(device) for repre in representations]
+        conditions = conditions.to(device)
         record = dataset.records[local_i]
         # Reference TS structure (atom-mapped, Kabsch frame).
         ref_ts_pos, ref_ts_z = _extract_fragment_arrays(representations, 1)
         reactive_mask = record.reactive_mask
         dative_edges = record.dative_edges
-        per_sample_rows: List[Dict[str, Any]] = []
         for shot in range(num_samples):
             with torch.no_grad():
                 out_samples, _ = module.ddpm.inpaint(
@@ -234,14 +236,6 @@ def generate_ts_inpaintions(
                 core_rmsd = None
             gates = evaluate_geometry_gates(
                 gen_ts_pos, ref_ts_z, reactive_mask=reactive_mask, dative_edges=dative_edges
-            )
-            per_sample_rows.append(
-                {
-                    "shot": shot,
-                    "rmsd": rmsd,
-                    "reactive_core_rmsd": core_rmsd,
-                    "gates": gates.to_dict(),
-                }
             )
             results.append(
                 {
