@@ -602,8 +602,17 @@ class EnVariationalDiffusion(nn.Module):
 
         zt_xh = self.sample_combined_position_feature_noise(masks=fragments_masks)
         if self.pos_only:
+            # Same training convention as sample(): z_h = alpha_t * h0 (the
+            # pos_only forward zeroes eps_h, so the model sees the tail at
+            # alpha_t scale, ~1e-5 at t=1).  h0 is the raw (normalized only by
+            # the caller's normalizer) tail passed in.
+            t_ones = torch.ones((n_samples, 1), device=h0[0].device)
+            alpha_T = self.schedule.alpha(self.schedule.gamma_module(t_ones), h0[0])
             zt_xh = [
-                torch.cat([zt_xh[ii][:, : self.pos_dim], h0[ii]], dim=1)
+                torch.cat(
+                    [zt_xh[ii][:, : self.pos_dim], alpha_T * h0[ii]],
+                    dim=1,
+                )
                 for ii in range(len(h0))
             ]
 
@@ -632,6 +641,10 @@ class EnVariationalDiffusion(nn.Module):
 
             # print(s, zt_xh)
 
+            # Tail scale at the post-step level s (training convention alpha_s * x_h).
+            gamma_s = self.schedule.gamma_module(s_array)
+            alpha_s = self.schedule.alpha(gamma_s, zt_xh[0])
+
             zt_xh = self.sample_p_zs_given_zt(
                 s=s_array,
                 t=t_array,
@@ -644,7 +657,9 @@ class EnVariationalDiffusion(nn.Module):
             )
             if self.pos_only:
                 zt_xh = [
-                    torch.cat([zt_xh[ii][:, : self.pos_dim], h0[ii]], dim=1)
+                    torch.cat(
+                        [zt_xh[ii][:, : self.pos_dim], alpha_s * h0[ii]], dim=1
+                    )
                     for ii in range(len(h0))
                 ]
 
@@ -928,8 +943,20 @@ class EnVariationalDiffusion(nn.Module):
 
         zt_xh = self.sample_combined_position_feature_noise(masks=fragments_masks)
         if self.pos_only:
+            # pos_only training zeroes eps_h (sample_combined_position_feature_noise),
+            # so the model always sees the tail scaled as alpha_t * x_h.  Clamp with
+            # the same convention (gamma_module(t=1.0) -> alpha_T, ~1e-5) instead of
+            # full-scale h0; full-scale one-hot/charge at high noise is far outside
+            # the training input distribution and drives LEFTNet eps explosions.
+            t_ones = torch.ones((n_samples, 1), device=xh_fixed[0].device)
+            alpha_T = self.schedule.alpha(
+                self.schedule.gamma_module(t_ones), xh_fixed[0]
+            )
             zt_xh = [
-                torch.cat([zt_xh[ii][:, : self.pos_dim], h0[ii]], dim=1)
+                torch.cat(
+                    [zt_xh[ii][:, : self.pos_dim], alpha_T * h0[ii]],
+                    dim=1,
+                )
                 for ii in range(len(h0))
             ]
 
@@ -963,6 +990,8 @@ class EnVariationalDiffusion(nn.Module):
                 gamma_s = self.schedule.inflate_batch_array(
                     self.schedule.gamma_module(s_array), xh_fixed[0]
                 )
+                # Tail scale at this step's level s (alpha_s * h0 convention).
+                alpha_s = self.schedule.alpha(gamma_s, xh_fixed[0])
 
                 zt_known, _ = self.noised_representation(
                     xh_fixed_normalized, fragments_masks, gamma_s
@@ -980,11 +1009,17 @@ class EnVariationalDiffusion(nn.Module):
 
                 if self.pos_only:
                     zt_known = [
-                        torch.cat([zt_known[ii][:, : self.pos_dim], h0[ii]], dim=1)
+                        torch.cat(
+                            [zt_known[ii][:, : self.pos_dim], alpha_s * h0[ii]],
+                            dim=1,
+                        )
                         for ii in range(len(h0))
                     ]
                     zt_unknown = [
-                        torch.cat([zt_unknown[ii][:, : self.pos_dim], h0[ii]], dim=1)
+                        torch.cat(
+                            [zt_unknown[ii][:, : self.pos_dim], alpha_s * h0[ii]],
+                            dim=1,
+                        )
                         for ii in range(len(h0))
                     ]
 
@@ -1109,8 +1144,20 @@ class EnVariationalDiffusion(nn.Module):
 
         zt_xh = self.sample_combined_position_feature_noise(masks=fragments_masks)
         if self.pos_only:
+            # pos_only training zeroes eps_h (sample_combined_position_feature_noise),
+            # so the model always sees the tail scaled as alpha_t * x_h.  Clamp with
+            # the same convention (gamma_module(t=1.0) -> alpha_T, ~1e-5) instead of
+            # full-scale h0; full-scale one-hot/charge at high noise is far outside
+            # the training input distribution and drives LEFTNet eps explosions.
+            t_ones = torch.ones((n_samples, 1), device=xh_fixed[0].device)
+            alpha_T = self.schedule.alpha(
+                self.schedule.gamma_module(t_ones), xh_fixed[0]
+            )
             zt_xh = [
-                torch.cat([zt_xh[ii][:, : self.pos_dim], h0[ii]], dim=1)
+                torch.cat(
+                    [zt_xh[ii][:, : self.pos_dim], alpha_T * h0[ii]],
+                    dim=1,
+                )
                 for ii in range(len(h0))
             ]
 
@@ -1144,6 +1191,8 @@ class EnVariationalDiffusion(nn.Module):
                 gamma_s = self.schedule.inflate_batch_array(
                     self.schedule.gamma_module(s_array), xh_fixed[0]
                 )
+                # Tail scale at this step's level s (alpha_s * h0 convention).
+                alpha_s = self.schedule.alpha(gamma_s, xh_fixed[0])
 
                 zt_known, _ = self.noised_representation(
                     xh_fixed_normalized, fragments_masks, gamma_s
@@ -1161,11 +1210,17 @@ class EnVariationalDiffusion(nn.Module):
 
                 if self.pos_only:
                     zt_known = [
-                        torch.cat([zt_known[ii][:, : self.pos_dim], h0[ii]], dim=1)
+                        torch.cat(
+                            [zt_known[ii][:, : self.pos_dim], alpha_s * h0[ii]],
+                            dim=1,
+                        )
                         for ii in range(len(h0))
                     ]
                     zt_unknown = [
-                        torch.cat([zt_unknown[ii][:, : self.pos_dim], h0[ii]], dim=1)
+                        torch.cat(
+                            [zt_unknown[ii][:, : self.pos_dim], alpha_s * h0[ii]],
+                            dim=1,
+                        )
                         for ii in range(len(h0))
                     ]
 
@@ -1193,6 +1248,20 @@ class EnVariationalDiffusion(nn.Module):
                     zt_xh = self.sample_p_zt_given_zs(
                         zt_xh, fragments_masks, gamma_t, gamma_s
                     )
+                    if self.pos_only:
+                        # Resample re-noises the tail too; restore the training
+                        # convention at the jumped-back level t: alpha_t * h0.
+                        alpha_t = self.schedule.alpha(gamma_t, xh_fixed[0])
+                        zt_xh = [
+                            torch.cat(
+                                [
+                                    zt_xh[ii][:, : self.pos_dim],
+                                    alpha_t * h0[ii],
+                                ],
+                                dim=1,
+                            )
+                            for ii in range(len(h0))
+                        ]
                     s = t
 
                 s = s - 1
