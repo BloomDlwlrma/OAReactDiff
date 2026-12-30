@@ -1,0 +1,41 @@
+# Arm B: pretrained_transfer
+# Vocab-expanded embedding surgery on pretrained-ts1x-diff.ckpt, encoder warmup,
+# then full fine-tune on the bh_rtp.v1 ligand-grouped split with the sparse graph.
+
+model:
+  num_layers: 6
+  hidden_channels: 196
+  num_radial: 96
+  in_hidden_channels: 8
+  cutoff_angstrom: 10.0
+  # Post-RCA Arm B NaN fix (transfer-time scale normalization); Arm C leaves both null.
+  deg_norm_ref: 12.0
+  pos_prjt_max_radius: 3.0
+
+data:
+  data_directory: data/bh_pilot_rtp_v1
+  split_layout: auto
+  charge_mode: rescale_max_z
+  graph_mode: intra_radius_plus_one_to_one_inter
+  intra_cutoff_angstrom: 10.0
+
+optimizer:
+  learning_rate: 2.5e-4
+  weight_decay: 0.0
+  amsgrad: true
+
+training:
+  arm: pretrained_transfer
+  pretrained_checkpoint_path: pretrained-ts1x-diff.ckpt
+  encoder_warmup_epochs: 8
+  encoders_learning_rate_multiplier: 10.0
+  backbone_learning_rate_multiplier: 1.0
+  max_epochs: 2000
+  batch_size: 1
+  accumulate_grad_batches: 4
+  ema_decay: 0.999
+  use_ema: true
+  precision: 32-true
+  seed: 42
+  eval_inplaint_during_training: false
+  output_directory: model_path/oareactdiff_bh_pilot_runs/arm_b_pretrained_transfer

@@ -25,14 +25,30 @@ class EMACallback(Callback):
     If `use_ema_weights`, then the ema parameters of the network is set after training end.
     """
 
-    def __init__(self, decay=1e-4, use_ema_weights: bool = True):
-        self.decay = 1.0 - decay  # due to the different defition of `decay`
+    def __init__(self, decay=0.999, use_ema_weights: bool = True):
+        # timm's ModelEmaV2 uses the standard convention
+        # `ema = decay * ema + (1 - decay) * model`, so `decay` is passed through
+        # unchanged.  (Upstream inverted it with `1.0 - decay`, which turned a
+        # configured 0.999 into 0.001 and effectively disabled the EMA.)
+        if not 0.0 <= decay <= 1.0:
+            raise ValueError(f"decay must be in [0, 1], got {decay}")
+        self.decay = decay
         self.ema = None
         self.use_ema_weights = use_ema_weights
+        # Staging area for `state_dict_ema` loaded from a checkpoint before
+        # `on_fit_start` has constructed `ModelEmaV2` (PL restores callback
+        # state during `Trainer._run` before `on_fit_start` is called).
+        self._pending_ema_state_dict = None
 
     def on_fit_start(self, trainer, pl_module):
         "Initialize `ModelEmaV2` from timm to keep a copy of the moving average of the weights"
         self.ema = ModelEmaV2(pl_module, decay=self.decay, device=None)
+        # Apply EMA weights resumed from a checkpoint (loaded earlier, when
+        # `self.ema` was still None).  Ignore-the-reset semantics: the shadow is
+        # the checkpoint's EMA, not the fresh copy of the live weights.
+        if self._pending_ema_state_dict is not None:
+            self.ema.module.load_state_dict(self._pending_ema_state_dict)
+            self._pending_ema_state_dict = None
 
     def on_train_batch_end(
         self,
@@ -43,6 +59,10 @@ class EMACallback(Callback):
         batch_idx,
     ):
         "Update the stored parameters using a moving average"
+        # Skip the EMA update on a NaN-guarded step (zeroed grads, skipped
+        # optimizer step) so the shadow copy never absorbs non-finite weights.
+        if getattr(pl_module, "_skip_optimizer_step", False):
+            return
         # Update currently maintained parameters.
         self.ema.update(pl_module)
 
@@ -73,14 +93,23 @@ class EMACallback(Callback):
     def state_dict(self):
         if self.ema is not None:
             return {"state_dict_ema": get_state_dict(self.ema, unwrap_model)}
+        # No shadow yet (e.g. saved before on_fit_start): return an empty dict
+        # so PL skips this callback instead of storing None.
+        return {}
 
     # def on_load_checkpoint(self, checkpoint):
     #     if self.ema is not None:
     #         self.ema.module.load_state_dict(checkpoint["state_dict_ema"])
 
     def load_state_dict(self, state_dict: Dict[str, Any]) -> None:
+        saved = state_dict.get("state_dict_ema")
+        if saved is None:
+            return
         if self.ema is not None:
-            self.ema.module.load_state_dict(state_dict["state_dict_ema"])
+            self.ema.module.load_state_dict(saved)
+        else:
+            # Restored before on_fit_start creates ModelEmaV2: stage it.
+            self._pending_ema_state_dict = saved
 
     def store(self, parameters):
         "Save the current parameters for restoring later."
@@ -96,7 +125,12 @@ class EMACallback(Callback):
             param.data.copy_(c_param.data)
 
     def copy_to(self, shadow_parameters, parameters):
-        "Copy current parameters into given collection of parameters."
+        """Copy current parameters into given collection of parameters.
+
+        Copies all parameters unconditionally: during Arm B encoder warmup the
+        LEFTNet backbone has ``requires_grad=False`` but its EMA weights should
+        still be used for validation, and EMA updates keep updating all parameters
+        regardless of ``requires_grad``.
+        """
         for s_param, param in zip(shadow_parameters, parameters):
-            if param.requires_grad:
-                param.data.copy_(s_param.data)
+            param.data.copy_(s_param.data)

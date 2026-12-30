@@ -9,7 +9,11 @@ import numpy as np
 import pandas as pd
 
 from torch.utils.data import DataLoader
-from torch.optim.lr_scheduler import CosineAnnealingWarmRestarts, StepLR
+from torch.optim.lr_scheduler import (
+    CosineAnnealingWarmRestarts,
+    ReduceLROnPlateau,
+    StepLR,
+)
 from pytorch_lightning import LightningModule
 from torchmetrics.classification import (
     BinaryAccuracy,
@@ -26,6 +30,7 @@ from oa_reactdiff.dataset import (
     ProcessedTripleQM9,
     ProcessedTS1x,
 )
+from oa_reactdiff.dataset.bh_rtp import ProcessedBHReaction
 from oa_reactdiff.dynamics import EGNNDynamics, Confidence
 from oa_reactdiff.diffusion._schedule import DiffSchedule, PredefinedNoiseSchedule
 from oa_reactdiff.diffusion._normalizer import Normalizer, FEATURE_MAPPING
@@ -39,17 +44,56 @@ PROCESS_FUNC = {
     "DoubleQM9": ProcessedDoubleQM9,
     "TripleQM9": ProcessedTripleQM9,
     "TS1x": ProcessedTS1x,
+    "BHReaction": ProcessedBHReaction,
 }
 FILE_TYPE = {
     "QM9": ".npz",
     "DoubleQM9": ".npz",
     "TripleQM9": ".npz",
     "TS1x": ".pkl",
+    "BHReaction": ".npz",
 }
 LR_SCHEDULER = {
     "cos": CosineAnnealingWarmRestarts,
     "step": StepLR,
 }
+PLATEAU_MONITOR = "val-totloss"
+
+# String key stored in `hyper_parameters["model"]`.
+MODEL_KEY_LEFTNET = "leftnet"
+MODEL_KEY_EGNN = "egnn"
+
+
+def resolve_model_module(model):
+    """Map a model class/string key to the ``nn.Module`` class to instantiate.
+
+    Newly saved checkpoints store a *string* key (e.g. ``"leftnet"``) in
+    ``hyper_parameters["model"]`` so ``torch.load(..., weights_only=True)`` works;
+    legacy checkpoints may still carry the class object itself.
+    """
+    if isinstance(model, str):
+        if model.lower() == MODEL_KEY_LEFTNET:
+            from oa_reactdiff.model import LEFTNet
+
+            return LEFTNet
+        if model.lower() == MODEL_KEY_EGNN:
+            from oa_reactdiff.model import EGNN
+
+            return EGNN
+        raise KeyError(f"Unknown model key {model!r}")
+    return model
+
+
+def model_key_for(model) -> str:
+    """Canonical string key stored in hyper_parameters for a model class/string."""
+    if isinstance(model, str):
+        return model.lower()
+    name = getattr(model, "__name__", str(model)).lower()
+    if "leftnet" in name:
+        return MODEL_KEY_LEFTNET
+    if "egnn" in name:
+        return MODEL_KEY_EGNN
+    return name
 
 
 class DDPMModule(LightningModule):
@@ -80,8 +124,15 @@ class DDPMModule(LightningModule):
         eval_epochs: int = 20,
         source: Optional[Dict] = None,
         fixed_idx: Optional[List] = None,
+        graph_mode: str = "dense",
+        intra_cutoff_angstrom: float = 10.0,
+        eval_inplaint_during_training: bool = False,
     ) -> None:
         super().__init__()
+        from oa_reactdiff.model import LEFTNet
+
+        model = resolve_model_module(model) if model is not None else LEFTNet
+        self.model_key = model_key_for(model)
         egnn_dynamics = EGNNDynamics(
             model_config=model_config,
             node_nfs=node_nfs,
@@ -118,13 +169,15 @@ class DDPMModule(LightningModule):
             loss_type=loss_type,
             pos_only=pos_only,
             fixed_idx=fixed_idx,
+            graph_mode=graph_mode,
+            intra_cutoff_angstrom=intra_cutoff_angstrom,
         )
         self.model_config = model_config
         self.optimizer_config = optimizer_config
         self.training_config = training_config
         self.loss_type = loss_type
         self.n_fragments = len(fragment_names)
-        self.remove_h = training_config["remove_h"]
+        self.remove_h = training_config.get("remove_h", False)
         self.pos_only = pos_only
         self.process_type = process_type or "QM9"
         self.scales = scales
@@ -139,27 +192,174 @@ class DDPMModule(LightningModule):
             norm_values=norm_values,
         )
         self.eval_epochs = eval_epochs
+        self.eval_inplaint_during_training = eval_inplaint_during_training
+        # Arm B encoder warmup: freeze the LEFTNet backbone for the first
+        # `encoder_warmup_epochs` epochs, then unfreeze.  Optional LR multipliers
+        # create separate encoder/backbone param groups.
+        self.encoder_warmup_epochs = int(training_config.get("encoder_warmup_epochs", 0) or 0)
+        self.encoders_learning_rate_multiplier = float(
+            training_config.get("encoders_learning_rate_multiplier", 1.0) or 1.0
+        )
+        self.backbone_learning_rate_multiplier = float(
+            training_config.get("backbone_learning_rate_multiplier", 1.0) or 1.0
+        )
+        if self.encoder_warmup_epochs > 0:
+            self._set_backbone_frozen(True)
 
-        self.clip_grad = training_config["clip_grad"]
+        self.clip_grad = training_config.get("clip_grad", False)
         if self.clip_grad:
             self.gradnorm_queue = utils.Queue()
             self.gradnorm_queue.add(3000)
-        self.save_hyperparameters()
+
+        # NaN step guard state: set by configure_gradient_clipping when it sees a
+        # non-finite grad_norm (grads zeroed -> the pending optimizer.step() is a
+        # no-op); read by EMACallback.on_train_batch_end (skip that step's EMA
+        # update); cleared at the start of the next backward pass.  Plain Python
+        # attr: not in state_dict/hparams.
+        self._skip_optimizer_step = False
+
+        # Accumulators for PL 2.x `*_epoch_end` hooks (PL 1.x passed the list of
+        # step outputs as an argument; PL 2.x passes none).
+        self._val_step_outputs: List[Dict] = []
+        self._train_rmsd_outputs: List[Dict] = []
+        # Store a *string* model key (not the LEFTNet class object) so newly saved
+        # checkpoints load with torch.load(..., weights_only=True).
+        hparams = dict(
+            model_config=model_config,
+            optimizer_config=optimizer_config,
+            training_config=training_config,
+            node_nfs=node_nfs,
+            edge_nf=edge_nf,
+            condition_nf=condition_nf,
+            fragment_names=fragment_names,
+            pos_dim=pos_dim,
+            update_pocket_coords=update_pocket_coords,
+            condition_time=condition_time,
+            edge_cutoff=edge_cutoff,
+            norm_values=norm_values,
+            norm_biases=norm_biases,
+            noise_schedule=noise_schedule,
+            timesteps=timesteps,
+            precision=precision,
+            loss_type=loss_type,
+            pos_only=pos_only,
+            process_type=process_type,
+            model=self.model_key,
+            enforce_same_encoding=enforce_same_encoding,
+            scales=scales,
+            eval_epochs=eval_epochs,
+            source=None,
+            fixed_idx=fixed_idx,
+            graph_mode=graph_mode,
+            intra_cutoff_angstrom=intra_cutoff_angstrom,
+            eval_inplaint_during_training=eval_inplaint_during_training,
+        )
+        self.save_hyperparameters(hparams)
+
+    def _set_backbone_frozen(self, frozen: bool) -> None:
+        for param in self.ddpm.dynamics.model.parameters():
+            param.requires_grad = not frozen
+
+    def _is_warmup_epoch(self, epoch: Optional[int] = None) -> bool:
+        epoch = self.current_epoch if epoch is None else epoch
+        return self.encoder_warmup_epochs > 0 and epoch < self.encoder_warmup_epochs
+
+    def backward(self, loss, *args, **kwargs) -> None:
+        """Clear the previous step's NaN-guard flag, then run the normal backward.
+
+        PL 2.4 runs, per optimizer step (and per accumulation batch for
+        `backward`): `training_step` -> `backward` -> `on_before_optimizer_step`
+        -> `configure_gradient_clipping` -> `optimizer.step` ->
+        `on_train_batch_end`.  Clearing `_skip_optimizer_step` here (before the
+        new step's `configure_gradient_clipping` can set it again) means the
+        flag stays visible to that step's `on_train_batch_end` (EMA skip) and is
+        never stale on the following step.
+        """
+        self._skip_optimizer_step = False
+        super().backward(loss, *args, **kwargs)
+
+    def on_train_epoch_start(self) -> None:
+        """Arm B encoder warmup: freeze backbone during warmup, then unfreeze."""
+        if self.encoder_warmup_epochs <= 0:
+            return
+        should_freeze = self._is_warmup_epoch()
+        self._set_backbone_frozen(should_freeze)
+        if self.trainer is not None and self.trainer.is_global_zero:
+            print(
+                f"Epoch {self.current_epoch}: backbone "
+                f"{'frozen (encoder warmup)' if should_freeze else 'unfrozen (full fine-tune)'}"
+            )
 
     def configure_optimizers(self):
-        optimizer = torch.optim.AdamW(self.ddpm.parameters(), **self.optimizer_config)
-        if not self.training_config["lr_schedule_type"] is None:
-            scheduler_func = LR_SCHEDULER[self.training_config["lr_schedule_type"]]
-            scheduler = scheduler_func(
-                optimizer=optimizer, **self.training_config["lr_schedule_config"]
-            )
-            return [optimizer], [scheduler]
+        # All parameters stay in the optimizer; during encoder warmup the backbone
+        # has requires_grad=False, so AdamW sees grad=None and leaves it untouched
+        # until `on_train_epoch_start` unfreezes it.
+        parameters = list(self.ddpm.parameters())
+        base_lr = self.optimizer_config.get("lr", self.optimizer_config.get("learning_rate"))
+        optimizer_kwargs = {
+            k: v for k, v in self.optimizer_config.items() if k not in ("lr", "learning_rate")
+        }
+        if (
+            self.encoders_learning_rate_multiplier != 1.0
+            or self.backbone_learning_rate_multiplier != 1.0
+        ):
+            enc_ids = {id(p) for p in self.ddpm.dynamics.encoders.parameters()}
+            enc_params = [p for p in parameters if id(p) in enc_ids]
+            backbone_params = [p for p in parameters if id(p) not in enc_ids]
+            param_groups = [
+                {"params": enc_params, "lr": base_lr * self.encoders_learning_rate_multiplier},
+                {"params": backbone_params, "lr": base_lr * self.backbone_learning_rate_multiplier},
+            ]
+            optimizer = torch.optim.AdamW(param_groups, **optimizer_kwargs)
         else:
+            optimizer = torch.optim.AdamW(parameters, lr=base_lr, **optimizer_kwargs)
+        schedule_type = self.training_config.get("lr_schedule_type")
+        if schedule_type is None:
             return optimizer
+        schedule_config = dict(self.training_config.get("lr_schedule_config") or {})
+        if schedule_type == "plateau":
+            # ReduceLROnPlateau must be returned as a Lightning scheduler dict with
+            # an explicit monitor (`val-totloss`, logged on the full validation set).
+            scheduler = ReduceLROnPlateau(optimizer, **schedule_config)
+            return {
+                "optimizer": optimizer,
+                "lr_scheduler": {
+                    "scheduler": scheduler,
+                    "monitor": PLATEAU_MONITOR,
+                    "interval": "epoch",
+                    "frequency": 1,
+                },
+            }
+        scheduler_func = LR_SCHEDULER[schedule_type]
+        scheduler = scheduler_func(optimizer=optimizer, **schedule_config)
+        return [optimizer], [scheduler]
 
     def setup(self, stage: Optional[str] = None):
         func = PROCESS_FUNC[self.process_type]
         ft = FILE_TYPE[self.process_type]
+        if self.process_type == "BHReaction":
+            # bh_rtp.v1: configurable data_directory + split; no hardcoded filenames.
+            data_dir = Path(self.training_config["datadir"])
+            common = dict(
+                data_dir=data_dir,
+                split_layout=self.training_config.get("split_layout", "auto"),
+                charge_mode=self.training_config.get("charge_mode", "drop"),
+                center=True,
+                strict_sha256=True,
+                device="cpu",
+            )
+            if stage == "fit":
+                self.train_dataset = func(split="train", **common)
+                self.val_dataset = func(split="val", **common)
+            elif stage in ("test", "validate"):
+                self.val_dataset = func(split="val", **common)
+                if stage == "test":
+                    self.test_dataset = func(split="test", **common)
+            elif stage == "predict":
+                self.test_dataset = func(split="test", **common)
+            else:
+                raise NotImplementedError
+            return
         if stage == "fit":
             self.train_dataset = func(
                 Path(self.training_config["datadir"], f"train_addprop{ft}"),
@@ -260,7 +460,6 @@ class DDPMModule(LightningModule):
             )
 
         nll = loss_t + loss_0 + loss_terms["kl_prior"]
-        # nll = loss_t
 
         for ii in range(self.n_fragments):
             info[f"error_t_{ii}"] = error_t_normalized[ii].mean().item() / (
@@ -321,8 +520,27 @@ class DDPMModule(LightningModule):
             xh_fixed,
             idx=1,
             threshold=0.5,
+            same_order=True,
         )
         return np.mean(rmsds), np.median(rmsds)
+
+    def _maybe_eval_inplaint(self, batch, batch_idx, prefix):
+        if (
+            not self.eval_inplaint_during_training
+            or self.eval_epochs <= 0
+            or (self.current_epoch + 1) % self.eval_epochs != 0
+            or batch_idx != 0
+        ):
+            return np.nan, np.nan
+        if batch_idx == 0:
+            if self.trainer.is_global_zero:
+                print(
+                    f"evaluation on samping for {prefix} batch...",
+                    batch[1].shape,
+                    batch_idx,
+                )
+            return self.eval_inplaint_batch(batch)
+        return np.nan, np.nan
 
     def training_step(self, batch, batch_idx):
         nll, info = self.compute_loss(batch)
@@ -332,35 +550,21 @@ class DDPMModule(LightningModule):
         for k, v in info.items():
             self.log(f"train-{k}", v, rank_zero_only=True)
 
-        if (self.current_epoch + 1) % self.eval_epochs == 0 and batch_idx == 0:
-            if self.trainer.is_global_zero:
-                print(
-                    "evaluation on samping for training batch...",
-                    batch[1].shape,
-                    batch_idx,
-                )
-            rmsd_mean, rmsd_median = self.eval_inplaint_batch(batch)
-            info["rmsd"], info["rmsd-median"] = rmsd_mean, rmsd_median
-        else:
-            info["rmsd"], info["rmsd-median"] = np.nan, np.nan
+        rmsd_mean, rmsd_median = self._maybe_eval_inplaint(batch, batch_idx, "training")
+        info["rmsd"], info["rmsd-median"] = rmsd_mean, rmsd_median
         info["loss"] = loss
-        return info
+        self._train_rmsd_outputs.append(
+            {"rmsd": rmsd_mean, "rmsd-median": rmsd_median}
+        )
+        return loss
 
     def _shared_eval(self, batch, batch_idx, prefix, *args):
         nll, info = self.compute_loss(batch)
         loss = nll.mean(0)
         info["totloss"] = loss.item()
 
-        if (self.current_epoch + 1) % self.eval_epochs == 0 and batch_idx == 0:
-            if self.trainer.is_global_zero:
-                print(
-                    "evaluation on samping for validation batch...",
-                    batch[1].shape,
-                    batch_idx,
-                )
-            info["rmsd"], info["rmsd-median"] = self.eval_inplaint_batch(batch)
-        else:
-            info["rmsd"], info["rmsd-median"] = np.nan, np.nan
+        rmsd_mean, rmsd_median = self._maybe_eval_inplaint(batch, batch_idx, "validation")
+        info["rmsd"], info["rmsd-median"] = rmsd_mean, rmsd_median
 
         info_prefix = {}
         for k, v in info.items():
@@ -368,29 +572,44 @@ class DDPMModule(LightningModule):
         return info_prefix
 
     def validation_step(self, batch, batch_idx, *args):
-        return self._shared_eval(batch, batch_idx, "val", *args)
+        out = self._shared_eval(batch, batch_idx, "val", *args)
+        self._val_step_outputs.append(out)
+        return out
 
     def test_step(self, batch, batch_idx, *args):
-        return self._shared_eval(batch, batch_idx, "test", *args)
+        out = self._shared_eval(batch, batch_idx, "test", *args)
+        self._val_step_outputs.append(out)
+        return out
 
-    def validation_epoch_end(self, val_step_outputs):
+    def on_validation_epoch_end(self):
+        """PL 2.x replacement for removed `validation_epoch_end`."""
+        val_step_outputs = self._val_step_outputs
+        self._val_step_outputs = []
+        if not val_step_outputs:
+            return
         val_epoch_metrics = average_over_batch_metrics(val_step_outputs)
-        if self.trainer.is_global_zero:
+        if self.trainer is not None and self.trainer.is_global_zero:
             pretty_print(self.current_epoch, val_epoch_metrics, prefix="val")
         val_epoch_metrics.update({"epoch": self.current_epoch})
         for k, v in val_epoch_metrics.items():
             self.log(k, v, sync_dist=True)
 
-    def training_epoch_end(self, outputs) -> None:
+    def on_train_epoch_end(self) -> None:
+        """PL 2.x replacement for removed `training_epoch_end`."""
+        outputs = self._train_rmsd_outputs
+        self._train_rmsd_outputs = []
+        if not outputs:
+            return
         epoch_metrics = average_over_batch_metrics(
             outputs, allowed=["rmsd", "rmsd-median"]
         )
-        self.log("train-rmsd", epoch_metrics["rmsd"], sync_dist=True)
-        self.log("train-rmsd-median", epoch_metrics["rmsd-median"], sync_dist=True)
+        for k, v in epoch_metrics.items():
+            self.log(f"train-{k}", v, sync_dist=True)
 
     def configure_gradient_clipping(
-        self, optimizer, optimizer_idx, gradient_clip_val, gradient_clip_algorithm
+        self, optimizer, gradient_clip_val=None, gradient_clip_algorithm=None
     ):
+        """PL 2.x signature (the `optimizer_idx` argument was removed)."""
         if not self.clip_grad:
             return
 
@@ -400,6 +619,25 @@ class DDPMModule(LightningModule):
         # Get current grad_norm
         params = [p for g in optimizer.param_groups for p in g["params"]]
         grad_norm = utils.get_grad_norm(params)
+
+        # NaN/Inf guard: `float('nan') > max_grad_norm` is False, so without this
+        # guard NaN grads reach AdamW (and EMACallback), permanently poisoning the
+        # weights.  Zero the grads and flag the step so the EMA update is skipped
+        # too; the pending `optimizer.step()` then sees grads None and is a no-op.
+        if not torch.isfinite(grad_norm):
+            n_params = sum(1 for p in params if p.grad is not None)
+            n_nonfinite = sum(
+                1
+                for p in params
+                if p.grad is not None and not torch.isfinite(p.grad).all()
+            )
+            optimizer.zero_grad(set_to_none=True)
+            self._skip_optimizer_step = True
+            print(
+                f"Warning: non-finite grad_norm ({float(grad_norm)}); zeroing gradients and "
+                f"skipping this optimizer step ({n_nonfinite}/{n_params} params non-finite)."
+            )
+            return
 
         # Lightning will handle the gradient clipping
         self.clip_gradients(
@@ -439,6 +677,10 @@ class ConfModule(LightningModule):
         target_key: str = "rmsd",
     ) -> None:
         super().__init__()
+        from oa_reactdiff.model import LEFTNet
+
+        model = resolve_model_module(model) if model is not None else LEFTNet
+        self.model_key = model_key_for(model)
         self.confidence = Confidence(
             model_config=model_config,
             node_nfs=node_nfs,
@@ -456,17 +698,36 @@ class ConfModule(LightningModule):
         self.optimizer_config = optimizer_config
         self.training_config = training_config
         self.n_fragments = len(fragment_names)
-        self.remove_h = training_config["remove_h"]
+        self.remove_h = training_config.get("remove_h", False)
         self.process_type = process_type or "QM9"
         self.classification = classification
         self.name_temp = name_temp
         self.target_key = target_key
 
-        self.clip_grad = training_config["clip_grad"]
+        self.clip_grad = training_config.get("clip_grad", False)
         if self.clip_grad:
             self.gradnorm_queue = utils.Queue()
             self.gradnorm_queue.add(3000)
-        self.save_hyperparameters()
+        self._val_step_outputs: List[Dict] = []
+        hparams = dict(
+            model_config=model_config,
+            optimizer_config=optimizer_config,
+            training_config=training_config,
+            node_nfs=node_nfs,
+            edge_nf=edge_nf,
+            condition_nf=condition_nf,
+            fragment_names=fragment_names,
+            pos_dim=pos_dim,
+            edge_cutoff=edge_cutoff,
+            process_type=process_type,
+            model=self.model_key,
+            enforce_same_encoding=enforce_same_encoding,
+            source=None,
+            classification=classification,
+            name_temp=name_temp,
+            target_key=target_key,
+        )
+        self.save_hyperparameters(hparams)
 
         if classification:
             self.AccEval = BinaryAccuracy(
@@ -489,14 +750,24 @@ class ConfModule(LightningModule):
         optimizer = torch.optim.AdamW(
             self.confidence.parameters(), **self.optimizer_config
         )
-        if not self.training_config["lr_schedule_type"] is None:
-            scheduler_func = LR_SCHEDULER[self.training_config["lr_schedule_type"]]
-            scheduler = scheduler_func(
-                optimizer=optimizer, **self.training_config["lr_schedule_config"]
-            )
-            return [optimizer], [scheduler]
-        else:
+        schedule_type = self.training_config.get("lr_schedule_type")
+        if schedule_type is None:
             return optimizer
+        schedule_config = dict(self.training_config.get("lr_schedule_config") or {})
+        if schedule_type == "plateau":
+            scheduler = ReduceLROnPlateau(optimizer, **schedule_config)
+            return {
+                "optimizer": optimizer,
+                "lr_scheduler": {
+                    "scheduler": scheduler,
+                    "monitor": PLATEAU_MONITOR,
+                    "interval": "epoch",
+                    "frequency": 1,
+                },
+            }
+        scheduler_func = LR_SCHEDULER[schedule_type]
+        scheduler = scheduler_func(optimizer=optimizer, **schedule_config)
+        return [optimizer], [scheduler]
 
     def setup(self, stage: Optional[str] = None):
         func = PROCESS_FUNC[self.process_type]
@@ -626,22 +897,32 @@ class ConfModule(LightningModule):
         return info_prefix
 
     def validation_step(self, batch, batch_idx, *args):
-        return self._shared_eval(batch, batch_idx, "val", *args)
+        out = self._shared_eval(batch, batch_idx, "val", *args)
+        self._val_step_outputs.append(out)
+        return out
 
     def test_step(self, batch, batch_idx, *args):
-        return self._shared_eval(batch, batch_idx, "test", *args)
+        out = self._shared_eval(batch, batch_idx, "test", *args)
+        self._val_step_outputs.append(out)
+        return out
 
-    def validation_epoch_end(self, val_step_outputs):
+    def on_validation_epoch_end(self):
+        """PL 2.x replacement for removed `validation_epoch_end`."""
+        val_step_outputs = self._val_step_outputs
+        self._val_step_outputs = []
+        if not val_step_outputs:
+            return
         val_epoch_metrics = average_over_batch_metrics(val_step_outputs)
-        if self.trainer.is_global_zero:
+        if self.trainer is not None and self.trainer.is_global_zero:
             pretty_print(self.current_epoch, val_epoch_metrics, prefix="val")
         val_epoch_metrics.update({"epoch": self.current_epoch})
         for k, v in val_epoch_metrics.items():
             self.log(k, v, sync_dist=True)
 
     def configure_gradient_clipping(
-        self, optimizer, optimizer_idx, gradient_clip_val, gradient_clip_algorithm
+        self, optimizer, gradient_clip_val=None, gradient_clip_algorithm=None
     ):
+        """PL 2.x signature (the `optimizer_idx` argument was removed)."""
         if not self.clip_grad:
             return
 

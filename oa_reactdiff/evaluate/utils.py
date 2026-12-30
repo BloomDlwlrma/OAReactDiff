@@ -4,7 +4,6 @@ import torch
 from oa_reactdiff.trainer.pl_trainer import DDPMModule
 from oa_reactdiff.diffusion._schedule import DiffSchedule, PredefinedNoiseSchedule
 from oa_reactdiff.diffusion._normalizer import FEATURE_MAPPING
-from oa_reactdiff.analyze.geomopt import calc_deltaE, compute_efh
 
 EV2KCALMOL = 23.06
 AU2KCALMOL = 627.5
@@ -57,13 +56,15 @@ def inplaint_batch(
         resamplings=resamplings,
         jump_length=jump_length,
         timesteps=None,
-        xh_fixed=xh_fixed,
+        xh_fixed=[x.clone() for x in xh_fixed],
         frag_fixed=frag_fixed,
     )
     return out_samples[0], xh_fixed, fragments_nodes
 
 
 def batch_ts_deltaE(bz, xc="wb97x", localpath="tmp"):
+    from oa_reactdiff.analyze.geomopt import calc_deltaE
+
     deltaEs = []
     for ii in range(bz):
         deltaEs.append(
@@ -79,6 +80,8 @@ def batch_ts_deltaE(bz, xc="wb97x", localpath="tmp"):
 
 
 def batch_E(bz, prefix="gen"):
+    from oa_reactdiff.analyze.geomopt import compute_efh
+
     Es = []
     for ii in range(bz):
         mf, _, _ = compute_efh(

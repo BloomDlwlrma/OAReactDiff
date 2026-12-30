@@ -1,0 +1,38 @@
+# Arm C: compact_sparse_scratch
+# Clean compact LEFTNet (L=4, H=128) trained from scratch on the same bh_rtp.v1
+# ligand-grouped split, sparse graph, and loss as Arm B.
+
+model:
+  num_layers: 4
+  hidden_channels: 128
+  num_radial: 96
+  in_hidden_channels: 8
+  cutoff_angstrom: 10.0
+  deg_norm_ref: null
+  pos_prjt_max_radius: null
+
+data:
+  data_directory: data/bh_pilot_rtp_v1
+  split_layout: auto
+  charge_mode: rescale_max_z
+  graph_mode: intra_radius_plus_one_to_one_inter
+  intra_cutoff_angstrom: 10.0
+
+optimizer:
+  learning_rate: 2.5e-4
+  weight_decay: 0.0
+  amsgrad: true
+
+training:
+  arm: compact_sparse_scratch
+  pretrained_checkpoint_path: null
+  encoder_warmup_epochs: 0
+  max_epochs: 2000
+  batch_size: 2
+  accumulate_grad_batches: 4
+  ema_decay: 0.999
+  use_ema: true
+  precision: 32-true
+  seed: 42
+  eval_inplaint_during_training: false
+  output_directory: model_path/oareactdiff_bh_pilot_runs/arm_c_compact_sparse_scratch

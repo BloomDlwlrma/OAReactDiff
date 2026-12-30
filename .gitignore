@@ -110,3 +110,30 @@ ENV/
 
 *.ckpt
 oa_reactdiff/trainer/wandb
+
+# --- bh-pilot storage policy (no Git LFS uploads, binaries + raw outputs gitignored) ---
+# Trained checkpoints and promoted pilot model artifacts
+*.pth
+*.pt
+model_path/oareactdiff_bh_*/
+# Preprocessed bh_rtp.v1 binaries (shared on ModelScope, never committed)
+data/bh_pilot_rtp_v1/
+data/bh_rtp*/
+data/bh_pilot*/splits/*.npz
+data/bh_pilot*/splits/*.npy
+data/bh_pilot*/splits/*.pkl
+data/bh_pilot*/splits/*.pt
+data/bh_pilot*/splits/*.h5
+splits/*.npz
+splits/*.npy
+splits/*.pkl
+splits/*.pt
+splits/*.h5
+# Raw sampling / trajectory / evaluation outputs
+results/
+wandb/
+*.xyz.tmp
+outputs/
+eval_outputs/
+lightning_logs/
+checkpoint/

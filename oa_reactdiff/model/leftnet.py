@@ -607,6 +607,8 @@ class LEFTNet(torch.nn.Module):
         for_conf: bool = False,
         ff: bool = False,
         object_aware: bool = True,
+        deg_norm_ref: Optional[float] = None,
+        pos_prjt_max_radius: Optional[float] = None,
         **kwargs,
     ):
         super(LEFTNet, self).__init__()
@@ -621,6 +623,23 @@ class LEFTNet(torch.nn.Module):
         self.for_conf = for_conf
         self.ff = ff
         self.object_aware = object_aware
+        # Optional transfer-time scale normalizers (plain float attributes; no
+        # parameters/buffers, so the state_dict inventory is unchanged).  Both
+        # default to None, which is the exact identity (Transition1x path).
+        if deg_norm_ref is not None and not (
+            math.isfinite(float(deg_norm_ref)) and float(deg_norm_ref) > 0
+        ):
+            raise ValueError(f"deg_norm_ref must be finite and > 0 when set, got {deg_norm_ref!r}")
+        if pos_prjt_max_radius is not None and not (
+            math.isfinite(float(pos_prjt_max_radius)) and float(pos_prjt_max_radius) > 0
+        ):
+            raise ValueError(
+                f"pos_prjt_max_radius must be finite and > 0 when set, got {pos_prjt_max_radius!r}"
+            )
+        self.deg_norm_ref = float(deg_norm_ref) if deg_norm_ref is not None else None
+        self.pos_prjt_max_radius = (
+            float(pos_prjt_max_radius) if pos_prjt_max_radius is not None else None
+        )
 
         self.embedding = nn.Linear(in_hidden_channels, hidden_channels)
         self.embedding_out = nn.Linear(hidden_channels, in_hidden_channels)
@@ -706,20 +725,41 @@ class LEFTNet(torch.nn.Module):
 
     @staticmethod
     def assemble_nodemask(edge_index: Tensor, pos: Tensor):
-        node_mask = torch.zeros(pos.size(0), device=pos.device)
-        node_mask[:] = -1
-        _i, _j = edge_index
-        _ind = 0
-        for center in range(pos.size(0)):
-            if node_mask[center] > -1:
-                continue
-            _connected = _j[torch.where(_i == center)]
-            _connected = torch.concat(
-                [_connected, torch.tensor([center], device=pos.device)]
-            )
-            node_mask[_connected] = _ind
-            _ind += 1
-        return node_mask
+        """Label connected components of the (undirected) graph ``edge_index``.
+
+        Vectorized label propagation (``scatter_reduce(..., reduce="amin")``); the
+        component id equals the ascending rank of each component's smallest node
+        index.  This implements true undirected connected components rather than the
+        upstream sequential ``for center in range(N)`` loop, which was a directed
+        greedy pass that could overwrite labels on symmetric graphs (e.g. a 2-sample
+        batch got ~20 spurious ids where 2 components exist).  On the realistic
+        per-fragment contiguous cutoff graph used by LEFTNet both give the same
+        partition; on multi-edge graphs the new code is the correct one.
+
+        Args:
+            edge_index (Tensor): ``[2, E]`` directed edges of a single graph.
+            pos (Tensor): ``[N, 3]`` coordinates (only ``N`` and the device matter).
+
+        Returns:
+            Tensor: ``[N]`` float tensor of component ids in ``0..C-1``.
+        """
+        n_nodes = pos.size(0)
+        device = pos.device
+        labels = torch.arange(n_nodes, device=device, dtype=torch.long)
+        if edge_index.numel() == 0:
+            return labels.to(dtype=pos.dtype)
+        i, j = edge_index
+        # Propagate the minimum node index across every edge until convergence.
+        # The number of iterations is bounded by the graph diameter (not N).
+        for _ in range(n_nodes):
+            updated = labels.clone()
+            updated.scatter_reduce_(0, i, labels[j], reduce="amin", include_self=True)
+            updated.scatter_reduce_(0, j, labels[i], reduce="amin", include_self=True)
+            if torch.equal(updated, labels):
+                break
+            labels = updated
+        _, inverse = torch.unique(labels, sorted=True, return_inverse=True)
+        return inverse.to(dtype=pos.dtype)
 
     def forward(
         self,
@@ -785,10 +825,20 @@ class LEFTNet(torch.nn.Module):
         rbounds = 0.5 * (torch.cos(dist * pi / self.cutoff) + 1.0)
         f = rbounds.unsqueeze(-1) * f
 
-        # init node features
-        s = self.neighbor_emb(h, z_emb, edge_index, f)
+        # Optional per-target-node degree normalization (identity when deg <= ref,
+        # and completely skipped when deg_norm_ref is None).
+        deg_scale = None
+        if self.deg_norm_ref is not None:
+            tot_deg = torch.bincount(j, minlength=pos.size(0)).to(f.dtype).clamp(min=1.0)
+            deg_scale = (self.deg_norm_ref / tot_deg).clamp(max=1.0)
+            f_for_emb = f * deg_scale[j].unsqueeze(-1)
+        else:
+            f_for_emb = f
 
-        NE1 = self.s2v(s, coord_diff.unsqueeze(-1), edge_index, f)
+        # init node features
+        s = self.neighbor_emb(h, z_emb, edge_index, f_for_emb)
+
+        NE1 = self.s2v(s, coord_diff.unsqueeze(-1), edge_index, f_for_emb)
         scalrization1 = torch.sum(NE1[i].unsqueeze(2) * frame.unsqueeze(-1), dim=1)
         scalrization2 = torch.sum(NE1[j].unsqueeze(2) * frame.unsqueeze(-1), dim=1)
         if self.reflect_equiv:
@@ -832,6 +882,12 @@ class LEFTNet(torch.nn.Module):
         )
 
         pos_prjt = torch.sum(pos_frame.unsqueeze(-1) * nodeframe, dim=1)
+        if self.pos_prjt_max_radius is not None:
+            # Smoothly bound the COM radius to the Transition1x training range;
+            # near-identity for |pos_prjt| << max and equivariance-preserving.
+            pos_prjt = self.pos_prjt_max_radius * torch.tanh(
+                pos_prjt / self.pos_prjt_max_radius
+            )
 
         vec = torch.zeros(s.size(0), 3, s.size(1), device=s.device)
         gradient = torch.zeros(s.size(0), 3, device=s.device)
@@ -854,6 +910,9 @@ class LEFTNet(torch.nn.Module):
                 coord_diff,
                 coord_cross,
             )
+            if deg_scale is not None:
+                dx = dx * deg_scale.unsqueeze(-1)
+                dvec = dvec * deg_scale.unsqueeze(-1).unsqueeze(-1)
             s = s + dx
             vec = vec + dvec
             s = s * self.inv_sqrt_2
